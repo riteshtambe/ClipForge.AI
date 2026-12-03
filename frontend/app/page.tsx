@@ -1,0 +1,1151 @@
+﻿"use client";
+
+import React, { useState, useRef, useEffect } from "react";
+
+const API = "http://127.0.0.1:8000";
+
+type Word = {
+  word: string;
+  start: number;
+  end: number;
+  deleted?: boolean;
+};
+
+type ClipMetrics = {
+  overall_pct: number;
+  instagram_pct: number;
+  youtube_pct: number;
+  hook_3s_pct: number;
+  retention_pct: number;
+  shareability_pct: number;
+  wpm: number;
+  dead_air_pct: number;
+  recommended_use: string;
+  tip: string;
+};
+
+type Clip = {
+  title: string;
+  start_time: number;
+  end_time: number;
+  hook_reason: string;
+  virality_score?: number;
+  rendered_url?: string;
+  cover_url?: string;
+  rendered_ratio?: string;
+  metrics?: ClipMetrics;
+};
+
+type ProjectSummary = {
+  id: string;
+  folder_name?: string;
+  filename: string;
+  status: string;
+};
+
+const VIDEO_TYPES = [
+  { value: "auto", label: "Auto Detect" },
+  { value: "tutorial", label: "Tutorial / How-To" },
+  { value: "interview", label: "Interview / Podcast" },
+  { value: "vlog", label: "Vlog / Action" },
+];
+
+const DURATION_OPTIONS = [30, 45, 60, 90];
+
+const GAME_SPLIT_OPTIONS = [
+  { value: "gamer", label: "Gamer (40% Cam Top + 60% Game Bot)" },
+  { value: "gamer_pip", label: "Gamer PiP (Blur-Fit Game + Cam)" },
+];
+
+const POD_SPLIT_OPTIONS = [
+  { value: "pod_auto", label: "Auto Detect (2-Person 50/50 | 1-Person Smart Crop)" },
+  { value: "pod_2_top_bot", label: "2-Way Top & Bottom (50/50 Live Tracked)" },
+  { value: "pod_3_way", label: "3-Way Split (Top P1 + Mid Blur-Fit Both + Bot P2)" },
+];
+
+const HIGHLIGHT_COLORS = [
+  { value: "yellow", swatch: "bg-yellow-400" },
+  { value: "green", swatch: "bg-green-400" },
+  { value: "cyan", swatch: "bg-cyan-400" },
+  { value: "red", swatch: "bg-red-500" },
+  { value: "blue", swatch: "bg-blue-500" },
+];
+
+const FONT_OPTIONS = ["Arial", "Impact", "Verdana", "Georgia"];
+
+function formatSec(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${s.toString().padStart(2, "0")}`;
+}
+
+export default function StudioPage() {
+  const [health, setHealth] = useState<{ ffmpeg: boolean; ollama: boolean } | null>(null);
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [projectId, setProjectId] = useState<string | null>(null);
+  const [filename, setFilename] = useState<string>("");
+  const [status, setStatus] = useState<string>("idle");
+  const [detectedType, setDetectedType] = useState<string>("auto");
+  const [videoUrl, setVideoUrl] = useState<string>("");
+  const [words, setWords] = useState<Word[]>([]);
+  const [clips, setClips] = useState<Clip[]>([]);
+  const [currentTime, setCurrentTime] = useState<number>(0);
+
+  // Import & Clip Extraction
+  const [youtubeUrl, setYoutubeUrl] = useState<string>("");
+  const [videoType, setVideoType] = useState<string>("auto");
+  const [clipCount, setClipCount] = useState<number>(6);
+  const [targetDuration, setTargetDuration] = useState<number>(60);
+  const [topicQuery, setTopicQuery] = useState<string>("");
+  const [shuffleSeed, setShuffleSeed] = useState<number>(0);
+  const [reranking, setReranking] = useState<boolean>(false);
+
+  // Framing (Separate Game & Podcast Split Views) + Style + Brand + BG Music
+  const [framingMode, setFramingMode] = useState<string>("crop");
+  const [gameSplitLayout, setGameSplitLayout] = useState<string>("gamer");
+  const [podSplitLayout, setPodSplitLayout] = useState<string>("pod_auto");
+  const [highlightColor, setHighlightColor] = useState<string>("yellow");
+  const [fontName, setFontName] = useState<string>("Arial");
+  const [uppercaseCaps, setUppercaseCaps] = useState<boolean>(false);
+  const [showHookBanner, setShowHookBanner] = useState<boolean>(true);
+  const [powerWords, setPowerWords] = useState<boolean>(true);
+  const [hasLogo, setHasLogo] = useState<boolean>(false);
+  const [useLogo, setUseLogo] = useState<boolean>(false);
+  const [hasOutro, setHasOutro] = useState<boolean>(false);
+  const [useOutro, setUseOutro] = useState<boolean>(false);
+  const [musicTracks, setMusicTracks] = useState<string[]>([]);
+  const [selectedMusic, setSelectedMusic] = useState<string>("");
+
+  // Text Cut & Silence Removal
+  const [silenceThreshold, setSilenceThreshold] = useState<number>(0.8);
+  const [cleanAudio, setCleanAudio] = useState<boolean>(true);
+  const [exportingCut, setExportingCut] = useState<boolean>(false);
+  const [editedCutUrl, setEditedCutUrl] = useState<string | null>(null);
+
+  // Rendering & Progress
+  const [renderingIdx, setRenderingIdx] = useState<number | null>(null);
+  const [renderingAll, setRenderingAll] = useState<boolean>(false);
+  const [renderPct, setRenderPct] = useState<number>(0);
+  const [renderStage, setRenderStage] = useState<string>("");
+  const [zipUrl, setZipUrl] = useState<string | null>(null);
+
+  // AI Co-Pilot
+  const [customAiPrompt, setCustomAiPrompt] = useState<string>("");
+  const [aiOutput, setAiOutput] = useState<string>("");
+  const [aiLoading, setAiLoading] = useState<boolean>(false);
+
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const logoInputRef = useRef<HTMLInputElement>(null);
+  const outroInputRef = useRef<HTMLInputElement>(null);
+  const musicInputRef = useRef<HTMLInputElement>(null);
+
+  const refreshProjects = async () => {
+    try {
+      const res = await fetch(`${API}/api/projects`);
+      if (res.ok) setProjects(await res.json());
+    } catch {}
+  };
+
+  const refreshAssets = async () => {
+    try {
+      const [hRes, lRes, oRes, mRes] = await Promise.all([
+        fetch(`${API}/api/health`),
+        fetch(`${API}/api/brand-logo`),
+        fetch(`${API}/api/brand-outro`),
+        fetch(`${API}/api/music`),
+      ]);
+      if (hRes.ok) setHealth(await hRes.json());
+      if (lRes.ok) {
+        const d = await lRes.json();
+        setHasLogo(Boolean(d.exists));
+        if (d.exists) setUseLogo(true);
+      }
+      if (oRes.ok) {
+        const d = await oRes.json();
+        setHasOutro(Boolean(d.exists));
+        if (d.exists) setUseOutro(true);
+      }
+      if (mRes.ok) {
+        const d = await mRes.json();
+        setMusicTracks(d.tracks || []);
+      }
+    } catch {}
+  };
+
+  useEffect(() => {
+    refreshAssets();
+    refreshProjects();
+  }, []);
+
+  useEffect(() => {
+    if (!projectId || status === "idle" || status === "ready" || status.startsWith("error")) return;
+    const timer = setInterval(async () => {
+      try {
+        const res = await fetch(`${API}/api/projects/${projectId}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        setStatus(data.status);
+        if (data.filename) setFilename(data.filename);
+        if (data.detected_type) setDetectedType(data.detected_type);
+        if (data.status === "ready") {
+          setVideoUrl(data.video_url);
+          setWords(data.words || []);
+          setClips(data.clips || []);
+          refreshProjects();
+          clearInterval(timer);
+        } else if (data.status.startsWith("error")) {
+          clearInterval(timer);
+        }
+      } catch {}
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [projectId, status]);
+
+  useEffect(() => {
+    if (!projectId || (renderingIdx === null && !renderingAll)) return;
+    const timer = setInterval(async () => {
+      try {
+        const res = await fetch(`${API}/api/projects/${projectId}/render-progress`);
+        if (res.ok) {
+          const d = await res.json();
+          setRenderPct(d.pct || 0);
+          setRenderStage(d.stage || "Rendering...");
+        }
+      } catch {}
+    }, 800);
+    return () => clearInterval(timer);
+  }, [projectId, renderingIdx, renderingAll]);
+
+  async function loadProject(id: string) {
+    const res = await fetch(`${API}/api/projects/${id}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    setProjectId(data.id);
+    setFilename(data.filename || id);
+    setStatus(data.status);
+    setDetectedType(data.detected_type || "auto");
+    setVideoUrl(data.video_url || "");
+    setWords(data.words || []);
+    setClips(data.clips || []);
+    setEditedCutUrl(null);
+    setZipUrl(null);
+  }
+
+  async function deleteProject(e: React.MouseEvent, id: string) {
+    e.stopPropagation();
+    await fetch(`${API}/api/projects/${id}`, { method: "DELETE" });
+    if (projectId === id) {
+      setProjectId(null);
+      setStatus("idle");
+      setWords([]);
+      setClips([]);
+      setVideoUrl("");
+    }
+    refreshProjects();
+  }
+
+  async function handleUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setStatus("Uploading media...");
+    setFilename(file.name);
+    setEditedCutUrl(null);
+    setZipUrl(null);
+    setAiOutput("");
+    const form = new FormData();
+    form.append("file", file);
+    const res = await fetch(
+      `${API}/api/upload?video_type=${videoType}&clip_count=${clipCount}&target_duration=${targetDuration}`,
+      { method: "POST", body: form }
+    );
+    const data = await res.json();
+    setProjectId(data.project_id);
+    setStatus("processing");
+    refreshProjects();
+  }
+
+  async function handleImportUrl() {
+    if (!youtubeUrl.trim()) return;
+    setStatus("Checking cache / downloading...");
+    setFilename(youtubeUrl.trim());
+    setEditedCutUrl(null);
+    setZipUrl(null);
+    setAiOutput("");
+    const res = await fetch(`${API}/api/import-url`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: youtubeUrl.trim(),
+        video_type: videoType,
+        clip_count: clipCount,
+        target_duration: targetDuration,
+      }),
+    });
+    const data = await res.json();
+    if (data.reused && data.status === "ready") {
+      await loadProject(data.project_id);
+    } else {
+      setProjectId(data.project_id);
+      setStatus("processing");
+    }
+    refreshProjects();
+  }
+
+  async function uploadAsset(file: File | undefined, endpoint: string, onDone: (data: any) => void) {
+    if (!file) return;
+    const form = new FormData();
+    form.append("file", file);
+    const res = await fetch(`${API}${endpoint}`, { method: "POST", body: form });
+    if (res.ok) onDone(await res.json());
+  }
+
+  async function rerankClips(overrideCount?: number, overrideDur?: number, nextSeed?: number) {
+    if (!projectId || status !== "ready") return;
+    setReranking(true);
+    setZipUrl(null);
+    try {
+      const res = await fetch(`${API}/api/projects/${projectId}/rerank`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clip_count: overrideCount ?? clipCount,
+          target_duration: overrideDur ?? targetDuration,
+          topic_query: topicQuery,
+          shuffle_seed: nextSeed !== undefined ? nextSeed : shuffleSeed,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setClips(data.clips || []);
+      }
+    } finally {
+      setReranking(false);
+    }
+  }
+
+  async function toggleDeleteWord(index: number) {
+    const updated = words.map((w, i) => (i === index ? { ...w, deleted: !w.deleted } : w));
+    setWords(updated);
+    if (projectId) {
+      await fetch(`${API}/api/projects/${projectId}/words`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ words: updated }),
+      });
+    }
+  }
+
+  async function removeFillerWords() {
+    const fillers = new Set(["um", "uh", "erm", "ah", "like", "you know", "basically", "literally"]);
+    const updated = words.map((w) => {
+      const clean = w.word.toLowerCase().replace(/[.,!?]/g, "").trim();
+      return fillers.has(clean) ? { ...w, deleted: true } : w;
+    });
+    setWords(updated);
+    if (projectId) {
+      await fetch(`${API}/api/projects/${projectId}/words`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ words: updated }),
+      });
+    }
+  }
+
+  async function exportTextCut() {
+    if (!projectId) return;
+    setExportingCut(true);
+    try {
+      const res = await fetch(`${API}/api/projects/${projectId}/export-text-cut`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ words, silence_threshold: silenceThreshold, clean_audio: cleanAudio }),
+      });
+      const data = await res.json();
+      setEditedCutUrl(`${data.edited_url}?t=${Date.now()}`);
+    } finally {
+      setExportingCut(false);
+    }
+  }
+
+  async function adjustClipBoundary(idx: number, field: "start_time" | "end_time", delta: number) {
+    const updated = clips.map((c, i) => {
+      if (i !== idx) return c;
+      const nextVal = Math.max(0, Number((c[field] + delta).toFixed(1)));
+      if (field === "start_time" && nextVal >= c.end_time - 4) return c;
+      if (field === "end_time" && nextVal <= c.start_time + 4) return c;
+      return { ...c, [field]: nextVal, rendered_url: undefined, cover_url: undefined };
+    });
+    setClips(updated);
+    if (projectId) {
+      await fetch(`${API}/api/projects/${projectId}/clips`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clips: updated }),
+      });
+    }
+  }
+
+  async function deleteClip(idx: number) {
+    const updated = clips.filter((_, i) => i !== idx);
+    setClips(updated);
+    setZipUrl(null);
+    if (projectId) {
+      await fetch(`${API}/api/projects/${projectId}/clips`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clips: updated }),
+      });
+    }
+  }
+
+  const activeSplitLayout =
+    framingMode === "game_split" ? gameSplitLayout : framingMode === "pod_split" ? podSplitLayout : "gamer";
+
+  async function renderVerticalClip(clip: Clip, idx: number, ratio: string = "9:16") {
+    if (!projectId) return;
+    setRenderingIdx(idx);
+    setRenderPct(5);
+    setRenderStage("Starting export...");
+    try {
+      const res = await fetch(`${API}/api/projects/${projectId}/render-clip`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          start_time: clip.start_time,
+          end_time: clip.end_time,
+          clip_index: idx + 1,
+          clip_title: clip.title,
+          aspect_ratio: ratio,
+          framing_mode: framingMode,
+          split_layout: activeSplitLayout,
+          use_logo: useLogo && hasLogo,
+          use_outro: useOutro && hasOutro,
+          music_track: selectedMusic,
+          caption_style: {
+            highlight_color: highlightColor,
+            font_name: fontName,
+            uppercase: uppercaseCaps,
+            show_hook_banner: showHookBanner,
+            power_words: powerWords,
+          },
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.detail || "Clip render failed on backend.");
+        return;
+      }
+      setClips((prev) =>
+        prev.map((c, i) =>
+          i === idx
+            ? {
+                ...c,
+                rendered_url: data.clip_url,
+                cover_url: data.cover_url || undefined,
+                rendered_ratio: ratio,
+                metrics: data.metrics,
+              }
+            : c
+        )
+      );
+    } finally {
+      setRenderingIdx(null);
+      setRenderPct(0);
+    }
+  }
+
+  async function renderAllBatch() {
+    if (!projectId || clips.length === 0) return;
+    setRenderingAll(true);
+    setRenderPct(5);
+    setRenderStage("Starting batch render...");
+    setZipUrl(null);
+    try {
+      const res = await fetch(`${API}/api/projects/${projectId}/render-all`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clips,
+          aspect_ratio: "9:16",
+          framing_mode: framingMode,
+          split_layout: activeSplitLayout,
+          use_logo: useLogo && hasLogo,
+          use_outro: useOutro && hasOutro,
+          music_track: selectedMusic,
+          caption_style: {
+            highlight_color: highlightColor,
+            font_name: fontName,
+            uppercase: uppercaseCaps,
+            show_hook_banner: showHookBanner,
+            power_words: powerWords,
+          },
+        }),
+      });
+      const data = await res.json();
+      setZipUrl(data.zip_url);
+      if (data.rendered) {
+        setClips((prev) =>
+          prev.map((c, i) => {
+            const m = data.rendered.find((r: any) => r.index === i);
+            return m
+              ? { ...c, rendered_url: m.url, cover_url: m.cover_url || undefined, rendered_ratio: m.ratio, metrics: m.metrics }
+              : c;
+          })
+        );
+      }
+    } finally {
+      setRenderingAll(false);
+      setRenderPct(0);
+    }
+  }
+
+  async function generateAIContent(promptType: string) {
+    if (!projectId || !promptType.trim()) return;
+    setAiLoading(true);
+    try {
+      const res = await fetch(`${API}/api/projects/${projectId}/ai-write`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt_type: promptType }),
+      });
+      const data = await res.json();
+      setAiOutput(data.content || "");
+    } finally {
+      setAiLoading(false);
+    }
+  }
+
+  const deletedCount = words.filter((w) => w.deleted).length;
+
+  return (
+    <main className="min-h-screen bg-zinc-950 text-zinc-100 p-6">
+      {/* Header matching original clean layout + all controls */}
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 pb-4 mb-6">
+        <div className="flex items-center gap-3">
+          <h1 className="text-xl font-bold tracking-tight">Local AI Video Studio (RTX Powered)</h1>
+          {health && (
+            <span className="text-xs bg-zinc-900 border border-zinc-800 px-2.5 py-1 rounded-lg text-zinc-400">
+              <span className={health.ffmpeg ? "text-emerald-400" : "text-red-400"}>● FFmpeg</span>{" "}
+              <span className={health.ollama ? "text-emerald-400" : "text-amber-400"}>● Ollama</span>
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {projects.length > 0 && (
+            <>
+              <select
+                value={projectId || ""}
+                onChange={(e) => e.target.value && loadProject(e.target.value)}
+                className="bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-2 text-xs text-zinc-200 max-w-[190px]"
+              >
+                <option value="">Recent ({projects.length})</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.filename || p.id}
+                  </option>
+                ))}
+              </select>
+              {projectId && (
+                <button
+                  onClick={(e) => deleteProject(e, projectId)}
+                  className="bg-zinc-900 hover:bg-red-950 border border-zinc-700 text-xs px-2.5 py-2 rounded-lg text-zinc-300"
+                >
+                  Delete
+                </button>
+              )}
+            </>
+          )}
+
+          <select
+            value={videoType}
+            onChange={(e) => setVideoType(e.target.value)}
+            className="bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-2 text-xs text-zinc-200"
+          >
+            {VIDEO_TYPES.map((vt) => (
+              <option key={vt.value} value={vt.value}>
+                {vt.label}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={targetDuration}
+            onChange={(e) => {
+              const d = Number(e.target.value);
+              setTargetDuration(d);
+              rerankClips(clipCount, d);
+            }}
+            className="bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-2 text-xs text-zinc-200"
+          >
+            {DURATION_OPTIONS.map((d) => (
+              <option key={d} value={d}>
+                ~{d}s
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={clipCount}
+            onChange={(e) => {
+              const n = Number(e.target.value);
+              setClipCount(n);
+              rerankClips(n, targetDuration);
+            }}
+            className="bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-2 text-xs text-zinc-200"
+          >
+            {[3, 6, 10, 15, 20].map((n) => (
+              <option key={n} value={n}>
+                {n} Clips
+              </option>
+            ))}
+          </select>
+
+          <div className="flex items-center bg-zinc-900 border border-zinc-700 rounded-lg overflow-hidden">
+            <input
+              type="text"
+              value={youtubeUrl}
+              onChange={(e) => setYoutubeUrl(e.target.value)}
+              placeholder="YouTube / Media URL..."
+              className="bg-transparent px-3 py-2 text-xs w-48 focus:outline-none"
+            />
+            <button
+              onClick={handleImportUrl}
+              className="bg-zinc-800 hover:bg-zinc-700 px-3 py-2 text-xs font-medium border-l border-zinc-700"
+            >
+              Import URL
+            </button>
+          </div>
+
+          <label className="bg-blue-600 hover:bg-blue-500 px-4 py-2 rounded-lg text-sm font-medium cursor-pointer">
+            Upload Media
+            <input type="file" accept="video/*,audio/*" onChange={handleUpload} className="hidden" />
+          </label>
+        </div>
+      </header>
+
+      {status !== "idle" && status !== "ready" && (
+        <div className="p-8 mb-6 text-center border border-zinc-800 rounded-xl bg-zinc-900">
+          <p className="text-base font-medium animate-pulse text-indigo-300">
+            {filename ? `${filename}: ` : ""}{status}
+          </p>
+        </div>
+      )}
+
+      {status === "ready" && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* LEFT (7 cols): Video Player + Framing/Split Controls + Text-Based Editor */}
+          <div className="lg:col-span-7 space-y-4">
+            <video
+              ref={videoRef}
+              src={videoUrl}
+              controls
+              onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+              className="w-full rounded-xl bg-black aspect-video border border-zinc-800"
+            />
+
+            {/* Framing Mode (Separate Game Split View & Pod Split View) + Caption/Brand Bar */}
+            <div className="p-3 bg-zinc-900 border border-zinc-800 rounded-xl space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-zinc-800">
+                <span className="text-xs font-semibold text-zinc-400">Framing:</span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setFramingMode("crop")}
+                    className={`px-2.5 py-1 rounded text-xs font-medium border ${
+                      framingMode === "crop"
+                        ? "bg-indigo-600 border-indigo-400 text-white"
+                        : "bg-zinc-950 border-zinc-700 text-zinc-400"
+                    }`}
+                  >
+                    Smart Track Crop
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFramingMode("blur_bg")}
+                    className={`px-2.5 py-1 rounded text-xs font-medium border ${
+                      framingMode === "blur_bg"
+                        ? "bg-indigo-600 border-indigo-400 text-white"
+                        : "bg-zinc-950 border-zinc-700 text-zinc-400"
+                    }`}
+                  >
+                    Fit Full (Blur BG)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFramingMode("game_split")}
+                    className={`px-2.5 py-1 rounded text-xs font-medium border ${
+                      framingMode === "game_split"
+                        ? "bg-pink-600 border-pink-400 text-white"
+                        : "bg-zinc-950 border-zinc-700 text-zinc-300 hover:border-pink-500/60"
+                    }`}
+                  >
+                    Game Split View
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFramingMode("pod_split")}
+                    className={`px-2.5 py-1 rounded text-xs font-medium border ${
+                      framingMode === "pod_split"
+                        ? "bg-emerald-600 border-emerald-400 text-white"
+                        : "bg-zinc-950 border-zinc-700 text-zinc-300 hover:border-emerald-500/60"
+                    }`}
+                  >
+                    Pod Split View
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFramingMode("audiogram")}
+                    className={`px-2.5 py-1 rounded text-xs font-medium border ${
+                      framingMode === "audiogram"
+                        ? "bg-indigo-600 border-indigo-400 text-white"
+                        : "bg-zinc-950 border-zinc-700 text-zinc-400"
+                    }`}
+                  >
+                    Audiogram Wave
+                  </button>
+                </div>
+              </div>
+
+              {/* Isolated Game Split View Options */}
+              {framingMode === "game_split" && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-zinc-800">
+                  <span className="text-xs text-pink-300 font-medium">Game Split Layout:</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {GAME_SPLIT_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setGameSplitLayout(opt.value)}
+                        className={`px-2.5 py-1 rounded text-xs font-medium border ${
+                          gameSplitLayout === opt.value
+                            ? "bg-pink-600 border-pink-400 text-white"
+                            : "bg-zinc-950 border-zinc-700 text-zinc-300"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Isolated Pod Split View Options */}
+              {framingMode === "pod_split" && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-zinc-800">
+                  <span className="text-xs text-emerald-300 font-medium">Podcast Split Layout:</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {POD_SPLIT_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setPodSplitLayout(opt.value)}
+                        className={`px-2.5 py-1 rounded text-xs font-medium border ${
+                          podSplitLayout === opt.value
+                            ? "bg-emerald-600 border-emerald-400 text-white"
+                            : "bg-zinc-950 border-zinc-700 text-zinc-300"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Captions, Brand Kit & BG Music Row */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  {HIGHLIGHT_COLORS.map((c) => (
+                    <button
+                      key={c.value}
+                      type="button"
+                      onClick={() => setHighlightColor(c.value)}
+                      className={`h-4 w-4 rounded-full ${c.swatch} border ${
+                        highlightColor === c.value ? "border-white scale-110" : "border-transparent opacity-70"
+                      }`}
+                    />
+                  ))}
+                  <select
+                    value={fontName}
+                    onChange={(e) => setFontName(e.target.value)}
+                    className="ml-1 bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-xs"
+                  >
+                    {FONT_OPTIONS.map((f) => (
+                      <option key={f} value={f}>
+                        {f}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <label className="flex items-center gap-1 cursor-pointer">
+                    <input type="checkbox" checked={showHookBanner} onChange={(e) => setShowHookBanner(e.target.checked)} />
+                    Hook
+                  </label>
+                  <label className="flex items-center gap-1 cursor-pointer">
+                    <input type="checkbox" checked={powerWords} onChange={(e) => setPowerWords(e.target.checked)} />
+                    Pop
+                  </label>
+                  <label className="flex items-center gap-1 cursor-pointer">
+                    <input type="checkbox" checked={uppercaseCaps} onChange={(e) => setUppercaseCaps(e.target.checked)} />
+                    CAPS
+                  </label>
+
+                  <input
+                    ref={logoInputRef}
+                    type="file"
+                    accept="image/*"
+                    onChange={(e) => uploadAsset(e.target.files?.[0], "/api/brand-logo", () => { setHasLogo(true); setUseLogo(true); })}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => (hasLogo ? setUseLogo(!useLogo) : logoInputRef.current?.click())}
+                    className={`px-2 py-1 rounded border ${useLogo && hasLogo ? "bg-indigo-600/30 border-indigo-500 text-indigo-200" : "bg-zinc-950 border-zinc-700 text-zinc-400"}`}
+                  >
+                    {hasLogo ? (useLogo ? "Logo: ON" : "Logo: OFF") : "+ Logo"}
+                  </button>
+
+                  <input
+                    ref={outroInputRef}
+                    type="file"
+                    accept="video/*"
+                    onChange={(e) => uploadAsset(e.target.files?.[0], "/api/brand-outro", () => { setHasOutro(true); setUseOutro(true); })}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => (hasOutro ? setUseOutro(!useOutro) : outroInputRef.current?.click())}
+                    className={`px-2 py-1 rounded border ${useOutro && hasOutro ? "bg-emerald-600/30 border-emerald-500 text-emerald-200" : "bg-zinc-950 border-zinc-700 text-zinc-400"}`}
+                  >
+                    {hasOutro ? (useOutro ? "Outro: ON" : "Outro: OFF") : "+ Outro"}
+                  </button>
+
+                  <select
+                    value={selectedMusic}
+                    onChange={(e) => setSelectedMusic(e.target.value)}
+                    className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 max-w-[130px]"
+                  >
+                    <option value="">No BG Music</option>
+                    {musicTracks.map((t) => (
+                      <option key={t} value={t}>
+                        {t}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    ref={musicInputRef}
+                    type="file"
+                    accept="audio/*"
+                    onChange={(e) => uploadAsset(e.target.files?.[0], "/api/music", (d) => { setMusicTracks(d.tracks || []); if (d.uploaded) setSelectedMusic(d.uploaded); })}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => musicInputRef.current?.click()}
+                    className="bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 px-2 py-1 rounded"
+                  >
+                    +MP3
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Text-Based Editor Controls */}
+            <div className="flex flex-wrap justify-between items-center gap-2">
+              <span className="text-xs text-zinc-400">
+                Click word to seek • Double-click to cut ({deletedCount} cut)
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <a href={`${API}/api/projects/${projectId}/export-subtitles/srt`} download="transcript.srt" className="bg-zinc-800 hover:bg-zinc-700 px-2 py-1 rounded text-xs">
+                  .SRT
+                </a>
+                <a href={`${API}/api/projects/${projectId}/export-subtitles/vtt`} download="transcript.vtt" className="bg-zinc-800 hover:bg-zinc-700 px-2 py-1 rounded text-xs">
+                  .VTT
+                </a>
+                <button
+                  onClick={removeFillerWords}
+                  className="bg-amber-600/20 border border-amber-500/40 text-amber-300 px-2.5 py-1 rounded text-xs"
+                >
+                  Cut Fillers
+                </button>
+                <label className="flex items-center gap-1 text-xs text-zinc-400">
+                  Gap&gt;{silenceThreshold}s
+                  <input
+                    type="range"
+                    min="0.3"
+                    max="2.5"
+                    step="0.1"
+                    value={silenceThreshold}
+                    onChange={(e) => setSilenceThreshold(parseFloat(e.target.value))}
+                    className="w-16 accent-indigo-500"
+                  />
+                </label>
+                <label className="flex items-center gap-1 text-xs text-zinc-300">
+                  <input type="checkbox" checked={cleanAudio} onChange={(e) => setCleanAudio(e.target.checked)} />
+                  Polish Audio
+                </label>
+                <button
+                  onClick={exportTextCut}
+                  disabled={exportingCut}
+                  className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 px-3 py-1.5 rounded-lg text-xs font-semibold"
+                >
+                  {exportingCut ? "Stitching..." : "Render Text Cuts"}
+                </button>
+              </div>
+            </div>
+
+            {editedCutUrl && (
+              <a href={editedCutUrl} target="_blank" rel="noreferrer" className="block text-xs text-emerald-400 underline">
+                Download Edited Clean Video (.mp4)
+              </a>
+            )}
+
+            <div className="p-4 bg-zinc-900 border border-zinc-800 rounded-xl max-h-80 overflow-y-auto leading-relaxed text-sm">
+              {words.map((w, idx) => {
+                const active = currentTime >= w.start && currentTime <= w.end;
+                return (
+                  <span
+                    key={idx}
+                    onClick={() => {
+                      if (videoRef.current) videoRef.current.currentTime = w.start;
+                    }}
+                    onDoubleClick={() => toggleDeleteWord(idx)}
+                    className={`cursor-pointer px-1 rounded select-none ${
+                      w.deleted
+                        ? "line-through text-red-400/60 bg-red-950/30"
+                        : active
+                        ? "bg-yellow-400 text-black font-semibold"
+                        : "hover:bg-zinc-800"
+                    }`}
+                  >
+                    {w.word}{" "}
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* RIGHT (5 cols): Viral 9:16 Clips + AI Content Repurposer */}
+          <div className="lg:col-span-5 space-y-6">
+            <section className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-semibold text-sm uppercase tracking-wider text-zinc-400">
+                  AI Viral Clips ({clips.length})
+                </h2>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={() => {
+                      const next = shuffleSeed + 1;
+                      setShuffleSeed(next);
+                      rerankClips(clipCount, targetDuration, next);
+                    }}
+                    disabled={reranking}
+                    title="Re-scan timeline with a fresh seed to generate new clips"
+                    className="px-2.5 py-1 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 rounded text-xs border border-zinc-700"
+                  >
+                    {reranking ? "Refreshing..." : "Refresh Clips"}
+                  </button>
+                  <button
+                    onClick={() => {
+                      const nextCount = Math.min(20, clipCount + 3);
+                      setClipCount(nextCount);
+                      rerankClips(nextCount, targetDuration, shuffleSeed);
+                    }}
+                    disabled={reranking}
+                    title="Expand clip count (+3 clips)"
+                    className="px-2.5 py-1 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 rounded text-xs"
+                  >
+                    {reranking ? "Finding..." : "Find More"}
+                  </button>
+                  <button
+                    onClick={renderAllBatch}
+                    disabled={renderingAll || clips.length === 0}
+                    className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 rounded text-xs font-semibold"
+                  >
+                    {renderingAll ? `${renderPct}%` : "Export All"}
+                  </button>
+                </div>
+              </div>
+
+              {(renderingIdx !== null || renderingAll) && (
+                <div className="bg-zinc-950 border border-indigo-500/40 rounded-lg p-2 text-xs text-indigo-300 space-y-1">
+                  <div className="flex justify-between">
+                    <span>{renderStage}</span>
+                    <span>{renderPct}%</span>
+                  </div>
+                  <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+                    <div className="h-full bg-indigo-500 transition-all" style={{ width: `${Math.max(8, renderPct)}%` }} />
+                  </div>
+                </div>
+              )}
+
+              <div className="flex gap-1.5">
+                <input
+                  type="text"
+                  value={topicQuery}
+                  onChange={(e) => setTopicQuery(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && rerankClips()}
+                  placeholder="Search clips by keyword..."
+                  className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 text-xs focus:outline-none"
+                />
+                <button onClick={() => rerankClips()} className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded text-xs">
+                  Find
+                </button>
+              </div>
+
+              {zipUrl && (
+                <a href={zipUrl} className="block text-center py-1.5 bg-emerald-600/20 border border-emerald-500/40 text-emerald-300 rounded text-xs font-medium">
+                  Download All Clips + Covers (.ZIP)
+                </a>
+              )}
+
+              <div className="space-y-3 max-h-[540px] overflow-y-auto pr-1">
+                {clips.map((clip, idx) => (
+                  <div key={idx} className="p-3 bg-zinc-950 rounded-lg border border-zinc-800 space-y-2">
+                    <div className="flex justify-between items-start gap-2">
+                      <h3 className="font-medium text-sm">
+                        #{idx + 1} {clip.title}
+                      </h3>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {clip.virality_score && (
+                          <span className="text-[11px] bg-indigo-500/20 text-indigo-300 px-1.5 py-0.5 rounded font-semibold">
+                            {clip.virality_score}/10
+                          </span>
+                        )}
+                        <button onClick={() => deleteClip(idx)} className="text-zinc-500 hover:text-red-400 text-xs">
+                          ✕
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between text-xs text-zinc-400 bg-zinc-900 px-2 py-1 rounded">
+                      <div className="flex items-center gap-1">
+                        <button onClick={() => adjustClipBoundary(idx, "start_time", -1)} className="px-1 bg-zinc-800 rounded">-1s</button>
+                        <span>{formatSec(clip.start_time)}</span>
+                        <button onClick={() => adjustClipBoundary(idx, "start_time", 1)} className="px-1 bg-zinc-800 rounded">+1s</button>
+                      </div>
+                      <span>–</span>
+                      <div className="flex items-center gap-1">
+                        <button onClick={() => adjustClipBoundary(idx, "end_time", -1)} className="px-1 bg-zinc-800 rounded">-1s</button>
+                        <span>{formatSec(clip.end_time)}</span>
+                        <button onClick={() => adjustClipBoundary(idx, "end_time", 1)} className="px-1 bg-zinc-800 rounded">+1s</button>
+                      </div>
+                      <button
+                        onClick={() => {
+                          if (videoRef.current) {
+                            videoRef.current.currentTime = clip.start_time;
+                            videoRef.current.play().catch(() => {});
+                          }
+                        }}
+                        className="text-indigo-400 hover:underline"
+                      >
+                        Preview
+                      </button>
+                    </div>
+
+                    <p className="text-xs text-zinc-400">{clip.hook_reason}</p>
+
+                    <div className="flex gap-1.5">
+                      <button
+                        disabled={renderingIdx === idx}
+                        onClick={() => renderVerticalClip(clip, idx, "9:16")}
+                        className="flex-1 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 rounded text-xs font-medium"
+                      >
+                        {renderingIdx === idx ? `Rendering ${renderPct}%...` : "Export 9:16 Captioned Clip"}
+                      </button>
+                      <button onClick={() => renderVerticalClip(clip, idx, "1:1")} className="px-2 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded text-xs">
+                        1:1
+                      </button>
+                      <button onClick={() => renderVerticalClip(clip, idx, "4:5")} className="px-2 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded text-xs">
+                        4:5
+                      </button>
+                      <button onClick={() => renderVerticalClip(clip, idx, "16:9")} className="px-2 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded text-xs">
+                        16:9
+                      </button>
+                    </div>
+
+                    {clip.rendered_url && (
+                      <div className="space-y-2 pt-1">
+                        <video src={clip.rendered_url} controls className="w-48 mx-auto rounded-lg" />
+                        <div className="flex justify-center gap-3 text-xs">
+                          <a href={clip.rendered_url} target="_blank" rel="noreferrer" className="text-emerald-400 underline">
+                            Download .MP4
+                          </a>
+                          {clip.cover_url && (
+                            <a href={clip.cover_url} target="_blank" rel="noreferrer" className="text-amber-300 underline">
+                              Cover .JPG
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {clip.metrics && (
+                      <div className="bg-zinc-900 border border-zinc-800 rounded p-2 text-[11px] space-y-1">
+                        <div className="flex justify-between font-semibold">
+                          <span>Score: {clip.metrics.overall_pct}%</span>
+                          <span className="text-emerald-300">{clip.metrics.recommended_use}</span>
+                        </div>
+                        <div className="flex justify-between text-zinc-400">
+                          <span>IG Reels: {clip.metrics.instagram_pct}%</span>
+                          <span>YT Shorts: {clip.metrics.youtube_pct}%</span>
+                          <span>{clip.metrics.wpm} WPM</span>
+                        </div>
+                        <p className="text-amber-300/90">Tip: {clip.metrics.tip}</p>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </section>
+
+            <section className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-3">
+              <h2 className="font-semibold text-sm uppercase tracking-wider text-zinc-400">
+                AI Content Repurposer
+              </h2>
+              <div className="flex gap-2">
+                <button onClick={() => generateAIContent("youtube")} className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded text-xs">
+                  YouTube SEO
+                </button>
+                <button onClick={() => generateAIContent("linkedin")} className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded text-xs">
+                  LinkedIn Post
+                </button>
+                <button onClick={() => generateAIContent("chapters")} className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded text-xs">
+                  Chapters
+                </button>
+              </div>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={customAiPrompt}
+                  onChange={(e) => setCustomAiPrompt(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && generateAIContent(customAiPrompt)}
+                  placeholder="Ask AI about this video..."
+                  className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 text-xs focus:outline-none"
+                />
+                <button
+                  onClick={() => generateAIContent(customAiPrompt)}
+                  disabled={aiLoading || !customAiPrompt.trim()}
+                  className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 rounded text-xs font-medium"
+                >
+                  Ask
+                </button>
+              </div>
+              {aiLoading && <p className="text-xs text-zinc-400 animate-pulse">Generating with Ollama...</p>}
+              {aiOutput && (
+                <pre className="text-xs whitespace-pre-wrap bg-zinc-950 p-3 rounded-lg border border-zinc-800 max-h-60 overflow-y-auto">
+                  {aiOutput}
+                </pre>
+              )}
+            </section>
+          </div>
+        </div>
+      )}
+    </main>
+  );
+}
+
+
