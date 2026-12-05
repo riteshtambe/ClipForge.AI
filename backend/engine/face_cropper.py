@@ -1034,6 +1034,102 @@ def build_pod_split_filter(
 # MAIN RENDER ENTRYPOINT
 # ==============================================================================
 
+def _run_ffmpeg_with_progress(
+    cmd: list[str],
+    total_duration: float,
+    progress_cb=None,
+    pct_start: float = 30.0,
+    pct_end: float = 88.0,
+) -> None:
+    """
+    Executes FFmpeg with `-progress pipe:1 -nostats` and streams exact `out_time_us`
+    encoding progress into `progress_cb(pct, stage)` in real time.
+    """
+    # Insert `-progress pipe:1 -nostats` right before output path
+    exec_cmd = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
+    proc = subprocess.Popen(
+        exec_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+
+    last_reported = int(pct_start)
+    safe_dur_us = max(1_000_000.0, float(total_duration) * 1_000_000.0)
+
+    if proc.stdout is not None:
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if line.startswith("out_time_us="):
+                val_str = line.split("=", 1)[1].strip()
+                if val_str.isdigit():
+                    ratio = max(0.0, min(1.0, int(val_str) / safe_dur_us))
+                    mapped_pct = int(round(pct_start + ratio * (pct_end - pct_start)))
+                    if mapped_pct > last_reported:
+                        last_reported = mapped_pct
+                        if progress_cb is not None:
+                            progress_cb(mapped_pct, f"Encoding video ({int(round(ratio * 100))}%)...")
+            elif line == "progress=end":
+                if progress_cb is not None:
+                    progress_cb(int(pct_end), "Finalizing MP4 container...")
+
+    stderr_out = proc.stderr.read() if proc.stderr is not None else ""
+    ret = proc.wait()
+    if ret != 0:
+        raise subprocess.CalledProcessError(ret, exec_cmd, output="", stderr=stderr_out)
+
+
+def _run_ffmpeg_with_progress(
+    cmd: list[str],
+    total_duration: float,
+    progress_cb=None,
+    pct_start: float = 30.0,
+    pct_end: float = 88.0,
+) -> None:
+    """
+    Executes FFmpeg with `-progress pipe:1 -nostats` and streams exact `out_time_us`
+    encoding progress into `progress_cb(pct, stage)` in real time.
+    """
+    # Insert `-progress pipe:1 -nostats` right before output path
+    exec_cmd = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
+    proc = subprocess.Popen(
+        exec_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+
+    last_reported = int(pct_start)
+    safe_dur_us = max(1_000_000.0, float(total_duration) * 1_000_000.0)
+
+    if proc.stdout is not None:
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if line.startswith("out_time_us="):
+                val_str = line.split("=", 1)[1].strip()
+                if val_str.isdigit():
+                    ratio = max(0.0, min(1.0, int(val_str) / safe_dur_us))
+                    mapped_pct = int(round(pct_start + ratio * (pct_end - pct_start)))
+                    if mapped_pct > last_reported:
+                        last_reported = mapped_pct
+                        if progress_cb is not None:
+                            progress_cb(mapped_pct, f"Encoding video ({int(round(ratio * 100))}%)...")
+            elif line == "progress=end":
+                if progress_cb is not None:
+                    progress_cb(int(pct_end), "Finalizing MP4 container...")
+
+    stderr_out = proc.stderr.read() if proc.stderr is not None else ""
+    ret = proc.wait()
+    if ret != 0:
+        raise subprocess.CalledProcessError(ret, exec_cmd, output="", stderr=stderr_out)
+
+
 def render_tracked_vertical_clip(
     video_path: Path,
     ass_path: Path,
@@ -1047,11 +1143,17 @@ def render_tracked_vertical_clip(
     music_path: Path | None = None,
     outro_path: Path | None = None,
     split_layout: str = "gamer",
+    progress_cb=None,
+    pct_start: float = 30.0,
+    pct_end: float = 88.0,
 ):
     duration = max(1.0, end - start)
     out_w, out_h = ASPECT_DIMENSIONS.get(aspect_ratio, (1080, 1920))
     video_exists = has_video_stream(video_path)
     effective_mode = framing_mode if video_exists else "audiogram"
+
+    if progress_cb is not None:
+        progress_cb(int(max(15, pct_start - 10)), "Tracking subject & building layout...")
 
     escaped_ass = str(ass_path).replace("\\", "/").replace(":", "\\:")
     use_logo = bool(logo_path and logo_path.exists())
@@ -1161,9 +1263,10 @@ def render_tracked_vertical_clip(
         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out_path),
     ]
 
+    if progress_cb is not None:
+        progress_cb(int(pct_start), "Starting FFmpeg GPU/CPU encoder...")
+
     try:
-        subprocess.run(nvenc_cmd, check=True)
+        _run_ffmpeg_with_progress(nvenc_cmd, duration, progress_cb=progress_cb, pct_start=pct_start, pct_end=pct_end)
     except subprocess.CalledProcessError:
-        subprocess.run(cpu_cmd, check=True)
-
-
+        _run_ffmpeg_with_progress(cpu_cmd, duration, progress_cb=progress_cb, pct_start=pct_start, pct_end=pct_end)

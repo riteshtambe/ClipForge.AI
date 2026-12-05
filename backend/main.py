@@ -1294,7 +1294,7 @@ async def render_clip(project_id: str, req: RenderClipRequest):
             margin_v=(1080 if is_game_seam else 340),
         )
 
-        set_render_progress(project_id, 40, f"Rendering Clip #{req.clip_index} ({req.aspect_ratio})...")
+        set_render_progress(project_id, 20, f"Analyzing framing for Clip #{req.clip_index}...")
         selected_music = (MUSIC_DIR / req.music_track) if req.music_track else None
         await asyncio.to_thread(
             render_tracked_vertical_clip,
@@ -1310,6 +1310,9 @@ async def render_clip(project_id: str, req: RenderClipRequest):
             selected_music if (selected_music and selected_music.exists()) else None,
             BRAND_OUTRO_PATH if req.use_outro else None,
             req.split_layout,
+            lambda pct, stg: set_render_progress(project_id, pct, f"Clip #{req.clip_index}: {stg}"),
+            30.0,
+            88.0,
         )
         os.replace(tmp_out_path, out_path)
 
@@ -1368,7 +1371,9 @@ def render_all_clips(project_id: str, req: RenderAllRequest):
     ts = int(time.time())
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for idx, c in enumerate(req.clips, start=1):
-            set_render_progress(project_id, int(((idx - 1) / total) * 100), f"Rendering Clip #{idx}/{total}...")
+            clip_p0 = ((idx - 1) / total) * 95.0
+            clip_p1 = (idx / total) * 95.0
+            set_render_progress(project_id, int(clip_p0), f"Clip {idx}/{total}: Preparing...")
             safe_start = max(0.0, float(c.get("start_time", 0.0)))
             safe_end = max(safe_start + 5.0, float(c.get("end_time", safe_start + 30.0)))
             ass_path = proj_dir / f"clip_{idx}_{ratio_tag}.ass"
@@ -1398,6 +1403,9 @@ def render_all_clips(project_id: str, req: RenderAllRequest):
                 music_path=selected_music if (selected_music and selected_music.exists()) else None,
                 outro_path=BRAND_OUTRO_PATH if req.use_outro else None,
                 split_layout=req.split_layout,
+                progress_cb=lambda pct, stg, i=idx: set_render_progress(project_id, pct, f"Clip {i}/{total}: {stg}"),
+                pct_start=clip_p0 + (clip_p1 - clip_p0) * 0.15,
+                pct_end=clip_p1,
             )
             os.replace(tmp_out_path, out_path)
             zf.write(out_path, arcname=out_filename)
@@ -1478,5 +1486,6 @@ def ai_write(project_id: str, req: AIWriteRequest):
         return {"content": resp["message"]["content"]}
     except Exception as e:
         raise HTTPException(502, f"Ollama local AI unavailable: {e}")
+
 
 
