@@ -139,10 +139,19 @@ export default function StudioPage() {
   const outroInputRef = useRef<HTMLInputElement>(null);
   const musicInputRef = useRef<HTMLInputElement>(null);
 
-  const refreshProjects = async () => {
+  const refreshProjects = async (autoLoadLatest: boolean = false) => {
     try {
       const res = await fetch(`${API}/api/projects`);
-      if (res.ok) setProjects(await res.json());
+      if (res.ok) {
+        const list: ProjectSummary[] = await res.json();
+        setProjects(list);
+        if (autoLoadLatest && list.length > 0) {
+          const latestReady = list.find((p) => p.status === "ready");
+          if (latestReady) {
+            await loadProject(latestReady.id);
+          }
+        }
+      }
     } catch {}
   };
 
@@ -174,7 +183,7 @@ export default function StudioPage() {
 
   useEffect(() => {
     refreshAssets();
-    refreshProjects();
+    refreshProjects(true);
   }, []);
 
   useEffect(() => {
@@ -191,7 +200,7 @@ export default function StudioPage() {
           setVideoUrl(data.video_url);
           setWords(data.words || []);
           setClips(data.clips || []);
-          refreshProjects();
+          refreshProjects(true);
           clearInterval(timer);
         } else if (data.status.startsWith("error")) {
           clearInterval(timer);
@@ -241,7 +250,7 @@ export default function StudioPage() {
       setClips([]);
       setVideoUrl("");
     }
-    refreshProjects();
+    refreshProjects(true);
   }
 
   async function handleUpload(e: React.ChangeEvent<HTMLInputElement>) {
@@ -261,7 +270,7 @@ export default function StudioPage() {
     const data = await res.json();
     setProjectId(data.project_id);
     setStatus("processing");
-    refreshProjects();
+    refreshProjects(true);
   }
 
   async function handleImportUrl() {
@@ -288,7 +297,7 @@ export default function StudioPage() {
       setProjectId(data.project_id);
       setStatus("processing");
     }
-    refreshProjects();
+    refreshProjects(true);
   }
 
   async function uploadAsset(file: File | undefined, endpoint: string, onDone: (data: any) => void) {
@@ -534,6 +543,22 @@ export default function StudioPage() {
         <div className="flex flex-wrap items-center gap-2">
           {projects.length > 0 && (
             <>
+              <button
+                type="button"
+                onClick={() => {
+                  setProjectId(null);
+                  setStatus("idle");
+                  setWords([]);
+                  setClips([]);
+                  setVideoUrl("");
+                  setEditedCutUrl(null);
+                  setZipUrl(null);
+                }}
+                title="Open Studio Dropzone for a new video"
+                className="bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs px-2.5 py-2 rounded-lg text-zinc-200"
+              >
+                + New
+              </button>
               <select
                 value={projectId || ""}
                 onChange={(e) => e.target.value && loadProject(e.target.value)}
@@ -1147,5 +1172,6 @@ export default function StudioPage() {
     </main>
   );
 }
+
 
 
