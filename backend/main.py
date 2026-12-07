@@ -1,4 +1,8 @@
-﻿import asyncio
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form
+import ast
+import webbrowser
+import asyncio
+from engine.face_cropper import RenderCancelledError
 import os
 import time
 import re
@@ -35,6 +39,11 @@ BRAND_LOGO_PATH = STORAGE / "brand_logo.png"
 BRAND_OUTRO_PATH = STORAGE / "brand_outro.mp4"
 MUSIC_DIR = STORAGE / "music"
 MUSIC_DIR.mkdir(parents=True, exist_ok=True)
+ZIP_ROOT_DIR = STORAGE / "ZIP"
+ZIP_EXPORT_ALL_DIR = ZIP_ROOT_DIR / "Export All"
+ZIP_EXPORT_SELECTED_DIR = ZIP_ROOT_DIR / "Export Selected"
+ZIP_EXPORT_ALL_DIR.mkdir(parents=True, exist_ok=True)
+ZIP_EXPORT_SELECTED_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="ClipForge Local AI Studio")
 
@@ -48,24 +57,10 @@ app.add_middleware(
 
 app.mount("/files", StaticFiles(directory=str(STORAGE)), name="files")
 
-RENDER_PROGRESS: dict[str, dict] = {}
-
-
-def set_render_progress(project_id: str, pct: int, stage: str = "Rendering..."):
-    RENDER_PROGRESS[project_id] = {
-        "pct": max(0, min(100, int(pct))),
-        "stage": stage,
-    }
-
-
-@contextmanager
 def get_db():
     conn = sqlite3.connect(str(DB_PATH))
     conn.row_factory = sqlite3.Row
-    try:
-        yield conn
-    finally:
-        conn.close()
+    return conn
 
 
 def init_db():
@@ -76,31 +71,209 @@ def init_db():
                 id TEXT PRIMARY KEY,
                 folder_name TEXT,
                 filename TEXT,
+                source_url TEXT,
+                detected_type TEXT,
                 status TEXT,
                 transcript_json TEXT,
                 clips_json TEXT,
-                detected_type TEXT,
                 signals_json TEXT,
-                source_url TEXT
+                created_at REAL
             )
             """
         )
-        cols = [r["name"] for r in conn.execute("PRAGMA table_info(projects)").fetchall()]
-        if "folder_name" not in cols:
-            conn.execute("ALTER TABLE projects ADD COLUMN folder_name TEXT")
-        if "detected_type" not in cols:
-            conn.execute("ALTER TABLE projects ADD COLUMN detected_type TEXT")
-        if "signals_json" not in cols:
-            conn.execute("ALTER TABLE projects ADD COLUMN signals_json TEXT")
-        if "source_url" not in cols:
-            conn.execute("ALTER TABLE projects ADD COLUMN source_url TEXT")
+        existing_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(projects)").fetchall()
+        }
+        expected_cols = {
+            "folder_name": "TEXT",
+            "filename": "TEXT",
+            "source_url": "TEXT",
+            "detected_type": "TEXT",
+            "status": "TEXT",
+            "transcript_json": "TEXT",
+            "clips_json": "TEXT",
+            "signals_json": "TEXT",
+            "created_at": "REAL",
+        }
+        for col, col_type in expected_cols.items():
+            if col not in existing_cols:
+                conn.execute(f"ALTER TABLE projects ADD COLUMN {col} {col_type}")
+
+        # Auto-recover any project folders on disk in storage/ that are missing from SQLite
+        known_folders = {
+            (r["folder_name"] or r["id"])
+            for r in conn.execute("SELECT id, folder_name FROM projects").fetchall()
+        }
+        skip_dirs = {"ZIP", "music", "__pycache__"}
+        if STORAGE.exists():
+            for d in STORAGE.iterdir():
+                if not d.is_dir() or d.name in skip_dirs or d.name.startswith("_verify"):
+                    continue
+                if d.name in known_folders:
+                    continue
+                media_files = [
+                    f for f in d.iterdir()
+                    if f.is_file() and f.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".mp3", ".wav", ".m4a"}
+                    and not f.name.startswith("clip_") and not f.name.startswith(".tmp_")
+                ]
+                if not media_files:
+                    continue
+                src_file = media_files[0]
+                proj_id = d.name.split("_")[-1] if "_" in d.name else d.name
+                # Ensure unique primary key
+                exists_id = conn.execute("SELECT 1 FROM projects WHERE id=?", (proj_id,)).fetchone()
+                if exists_id:
+                    proj_id = d.name
+                conn.execute(
+                    """
+                    INSERT INTO projects (
+                        id, folder_name, filename, source_url, detected_type,
+                        status, transcript_json, clips_json, signals_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        proj_id,
+                        d.name,
+                        src_file.name,
+                        "",
+                        "auto",
+                        "ready",
+                        "[]",
+                        "[]",
+                        "{}",
+                        src_file.stat().st_mtime,
+                    ),
+                )
         conn.commit()
 
 
 init_db()
 
 
-# -------------------- Pydantic Schemas --------------------
+RENDER_PROGRESS: dict[str, dict] = {}
+CANCELLED_RENDERS: set[str] = set()
+ACTIVE_RENDER_PROCS: dict[str, list] = {}
+ACTIVE_SESSION_FILES: dict[str, list[Path]] = {}
+ACTIVE_SESSION_META: dict[str, dict] = {}
+
+
+def set_render_progress(project_id: str, pct: int, stage: str):
+    RENDER_PROGRESS[project_id] = {"pct": max(0, min(100, int(pct))), "stage": stage}
+
+
+def track_session_file(project_id: str, path: Path | None):
+    if path is not None:
+        ACTIVE_SESSION_FILES.setdefault(project_id, []).append(path)
+
+
+def _unlink_with_retry(fpath: Path, retries: int = 5) -> bool:
+    for _ in range(retries):
+        try:
+            if not fpath.exists():
+                return False
+            fpath.unlink()
+            return True
+        except PermissionError:
+            time.sleep(0.15)
+        except Exception as exc:
+            print(f"[render-cancel] Warning: could not delete {fpath}: {exc}", flush=True)
+            return False
+    return False
+
+
+def cleanup_session_files(project_id: str) -> list[str]:
+    removed: list[str] = []
+    seen: set[str] = set()
+
+    # 1. Delete all explicitly tracked session artifacts (.tmp, .mp4, .ass, .jpg, .zip)
+    files = ACTIVE_SESSION_FILES.pop(project_id, [])
+    for fpath in reversed(files):
+        key = str(fpath.resolve()) if fpath.exists() else str(fpath)
+        if key in seen:
+            continue
+        seen.add(key)
+        if _unlink_with_retry(fpath):
+            removed.append(str(fpath))
+
+    # 2. Sweep project folder in storage/ for any .tmp_* or session-created clip artifacts
+    meta = ACTIVE_SESSION_META.pop(project_id, None)
+    if meta and meta.get("proj_dir"):
+        proj_dir = Path(meta["proj_dir"])
+        started_at = float(meta.get("started_at", 0.0))
+        if proj_dir.exists():
+            for item in proj_dir.iterdir():
+                if not item.is_file():
+                    continue
+                if item.name == "source.mp4" or item.name == "webcam_cache.json":
+                    continue
+                is_temp = item.name.startswith(".tmp_")
+                is_session_clip = (
+                    item.name.startswith("clip_")
+                    and item.stat().st_mtime >= (started_at - 1.0)
+                )
+                if is_temp or is_session_clip:
+                    key = str(item.resolve())
+                    if key not in seen and _unlink_with_retry(item):
+                        seen.add(key)
+                        removed.append(str(item))
+
+    return removed
+
+
+def clear_render_cancel(project_id: str, proj_dir: Path | None = None):
+    CANCELLED_RENDERS.discard(project_id)
+    ACTIVE_SESSION_FILES[project_id] = []
+    ACTIVE_SESSION_META[project_id] = {
+        "proj_dir": str(proj_dir) if proj_dir else "",
+        "started_at": time.time(),
+    }
+
+
+def is_render_cancelled(project_id: str) -> bool:
+    return project_id in CANCELLED_RENDERS
+
+
+def register_render_proc(project_id: str, proc):
+    if proc is None:
+        ACTIVE_RENDER_PROCS.pop(project_id, None)
+    else:
+        ACTIVE_RENDER_PROCS.setdefault(project_id, []).append(proc)
+
+
+@app.get("/api/projects/{project_id}/render-progress")
+def get_render_progress(project_id: str):
+    return RENDER_PROGRESS.get(project_id, {"pct": 0, "stage": "Idle"})
+
+@app.post("/api/projects/{project_id}/cancel-render")
+def cancel_render(project_id: str):
+    CANCELLED_RENDERS.add(project_id)
+    procs = ACTIVE_RENDER_PROCS.pop(project_id, [])
+    killed = 0
+    for p in procs:
+        try:
+            if p is not None and p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=1.5)
+                except Exception:
+                    p.kill()
+                    p.wait(timeout=1.5)
+                killed += 1
+        except Exception as exc:
+            print(f"[render-cancel] FFmpeg stop warning: {exc}", flush=True)
+
+    # Small grace delay so Windows releases file handles inside storage/<project>/
+    time.sleep(0.15)
+    removed = cleanup_session_files(project_id)
+    set_render_progress(project_id, 0, "Stopped & deleted from storage")
+    print(
+        f"[render-cancel] Project={project_id} | Stopped FFmpeg={killed} | Deleted from storage={len(removed)}",
+        flush=True,
+    )
+    for r in removed:
+        print(f"[render-cancel]   Deleted from storage: {r}", flush=True)
+    return {"cancelled": True, "killed_procs": killed, "deleted_files": removed}
+
 
 class CaptionStyle(BaseModel):
     highlight_color: str = "yellow"
@@ -108,34 +281,6 @@ class CaptionStyle(BaseModel):
     uppercase: bool = False
     show_hook_banner: bool = True
     power_words: bool = True
-
-
-class RerankRequest(BaseModel):
-    clip_count: int = 6
-    target_duration: int = 60
-    topic_query: str = ""
-    shuffle_seed: int = 0
-
-
-class ImportUrlRequest(BaseModel):
-    url: str
-    video_type: str = "auto"
-    clip_count: int = 6
-    target_duration: int = 60
-
-
-class UpdateWordsRequest(BaseModel):
-    words: list[dict]
-
-
-class UpdateClipsRequest(BaseModel):
-    clips: list[dict]
-
-
-class ExportTextCutRequest(BaseModel):
-    words: list[dict]
-    silence_threshold: float = 0.8
-    clean_audio: bool = True
 
 
 class RenderClipRequest(BaseModel):
@@ -154,6 +299,7 @@ class RenderClipRequest(BaseModel):
 
 class RenderAllRequest(BaseModel):
     clips: list[dict]
+    export_type: str = "all"
     aspect_ratio: str = "9:16"
     framing_mode: str = "crop"
     split_layout: str = "gamer"
@@ -167,1095 +313,575 @@ class AIWriteRequest(BaseModel):
     prompt_type: str
 
 
-# -------------------- Helpers --------------------
-
-GENRE_WEIGHTS = {
-    "gamer":     {"semantic": 0.28, "audio": 0.34, "motion": 0.38},
-    "podcast":   {"semantic": 0.52, "audio": 0.35, "motion": 0.13},
-    "tutorial":  {"semantic": 0.55, "audio": 0.25, "motion": 0.20},
-    "interview": {"semantic": 0.50, "audio": 0.35, "motion": 0.15},
-    "vlog":      {"semantic": 0.30, "audio": 0.30, "motion": 0.40},
-    "auto":      {"semantic": 0.45, "audio": 0.30, "motion": 0.25},
-}
-
-ASS_COLORS = {
-    "yellow": "&H0000FFFF&",
-    "green":  "&H004ADE80&",
-    "cyan":   "&H00FFFF00&",
-    "red":    "&H004444EF&",
-    "blue":   "&H00F6823B&",
-}
+class RerankRequest(BaseModel):
+    clip_count: int = 6
+    target_duration: int = 60
+    topic_query: str = ""
+    shuffle_seed: int = 0
 
 
-def extract_canonical_media_key(url: str) -> str:
-    clean = url.strip()
-    yt_match = re.search(r"(?:v=|youtu\.be/|shorts/|embed/)([A-Za-z0-9_-]{11})", clean)
-    if yt_match:
-        return f"yt:{yt_match.group(1)}"
-    return clean.rstrip("/")
+class ImportUrlRequest(BaseModel):
+    url: str
+    video_type: str = "auto"
+    clip_count: int = 6
+    target_duration: int = 60
 
 
-def sanitize_folder_name(raw_name: str, fallback_id: str) -> str:
-    stem = Path(raw_name).stem
-    clean = re.sub(r"[^a-zA-Z0-9_-]+", "_", stem).strip("_")[:42]
-    return f"{clean}_{fallback_id}" if clean else fallback_id
+class WordsUpdateRequest(BaseModel):
+    words: list[dict]
 
 
-def resolve_source_media(proj_dir: Path) -> Path:
-    for candidate in ("source.mp4", "source.webm", "source.mkv", "source.mov", "source.mp3", "source.wav", "source.m4a"):
-        p = proj_dir / candidate
-        if p.exists() and p.stat().st_size > 0:
-            return p
-    if proj_dir.exists():
-        for p in sorted(proj_dir.glob("source.*")):
-            if p.is_file() and p.stat().st_size > 0:
-                return p
-    return proj_dir / "source.mp4"
+class ClipsUpdateRequest(BaseModel):
+    clips: list[dict]
 
 
-def get_video_duration(media_path: Path) -> float:
-    if not media_path.exists():
-        return 0.0
-    res = subprocess.run(
-        [
-            "ffprobe", "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            str(media_path),
-        ],
-        capture_output=True,
-        text=True,
-    )
-    try:
-        return max(0.0, float(res.stdout.strip()))
-    except Exception:
-        return 0.0
+class TextCutRequest(BaseModel):
+    words: list[dict]
+    silence_threshold: float = 0.8
+    clean_audio: bool = True
 
 
-def set_project_status(project_id: str, status: str):
+@app.get("/api/projects")
+def get_all_projects():
     with get_db() as conn:
-        conn.execute("UPDATE projects SET status=? WHERE id=?", (status, project_id))
-        conn.commit()
+        rows = conn.execute(
+            "SELECT id, folder_name, filename, source_url, detected_type, status, created_at FROM projects ORDER BY COALESCE(created_at, 0) DESC"
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
-def compute_audio_rms_profile(wav_path: Path, window_sec: float = 2.0) -> list[tuple[float, float]]:
-    if not wav_path.exists():
-        return []
-    import wave
-    import array
+@app.get("/api/projects/{project_id}")
+def get_project_detail(project_id: str):
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Project not found")
 
-    samples = []
-    try:
-        with wave.open(str(wav_path), "rb") as wf:
-            rate = wf.getframerate() or 16000
-            chunk_frames = max(1, int(rate * window_sec))
-            t = 0.0
-            while True:
-                raw = wf.readframes(chunk_frames)
-                if not raw:
-                    break
-                arr = array.array("h", raw)
-                if arr:
-                    rms = (sum(x * x for x in arr) / len(arr)) ** 0.5
-                    samples.append((round(t, 2), rms))
-                t += window_sec
-    except Exception:
-        return []
-
-    if not samples:
-        return []
-    max_rms = max(s[1] for s in samples) or 1.0
-    return [(t, round(val / max_rms, 4)) for t, val in samples]
-
-
-def window_signal_score(profile: list[tuple[float, float]], start: float, end: float) -> float:
-    if not profile:
-        return 0.5
-    vals = [v for t, v in profile if start <= t <= end]
-    if not vals:
-        nearest = min(profile, key=lambda item: abs(item[0] - start))
-        return float(nearest[1])
-    return float(sum(vals) / len(vals))
-
-
-def detect_video_genre(words: list[dict], motion_profile: list[tuple[float, float]]) -> str:
-    text = " ".join(w["word"].lower() for w in words[:400])
-    tutorial_hits = len(re.findall(r"\b(step|how to|tutorial|install|setup|code|click|build|configure|guide|learn)\b", text))
-    interview_hits = len(re.findall(r"\b(podcast|interview|question|tell us|story|guest|conversation)\b", text))
-    avg_motion = (sum(v for _, v in motion_profile) / len(motion_profile)) if motion_profile else 0.3
-
-    if tutorial_hits >= 3:
-        return "tutorial"
-    if interview_hits >= 2:
-        return "interview"
-    if avg_motion > 0.48:
-        return "vlog"
-    return "auto"
-
-
-def snap_to_sentence_boundaries(
-    words: list[dict],
-    raw_start: float,
-    raw_end: float,
-    total_duration: float,
-    target_duration: float = 60.0,
-) -> tuple[float, float]:
-    safe_target = max(15.0, min(120.0, float(target_duration)))
-    if not words:
-        st = max(0.0, min(raw_start, max(0.0, total_duration - safe_target)))
-        return round(st, 2), round(min(total_duration, st + safe_target), 2)
-
-    snapped_start = raw_start
-    for i in range(len(words) - 1, -1, -1):
-        w = words[i]
-        if w["start"] > raw_start:
-            continue
-        if raw_start - w["start"] > 8.0:
-            break
-        if i == 0:
-            snapped_start = 0.0
-            break
-        prev = words[i - 1]
-        gap = w["start"] - prev["end"]
-        if prev["word"].endswith((".", "?", "!")) or gap >= 0.45:
-            snapped_start = w["start"]
-            break
-
-    snapped_start = max(0.0, snapped_start)
-    target_end = min(total_duration, snapped_start + safe_target)
-    min_end = snapped_start + (safe_target * 0.78)
-    max_end = min(total_duration, snapped_start + (safe_target * 1.15))
-
-    best_end = target_end
-    best_dist = 999.0
-    for i, w in enumerate(words):
-        if w["end"] < min_end:
-            continue
-        if w["end"] > max_end:
-            break
-        next_gap = (words[i + 1]["start"] - w["end"]) if i + 1 < len(words) else 1.0
-        if w["word"].endswith((".", "?", "!")) or next_gap >= 0.45:
-            dist = abs(w["end"] - target_end)
-            if dist < best_dist:
-                best_dist = dist
-                best_end = w["end"] + 0.15
-
-    best_end = min(total_duration, max(snapped_start + 10.0, best_end))
-    return round(snapped_start, 2), round(best_end, 2)
-
-
-def select_full_video_clips(
-    candidates: list[dict],
-    total_duration: float,
-    words: list[dict],
-    audio_profile: list[tuple[float, float]],
-    motion_profile: list[tuple[float, float]],
-    video_type: str = "auto",
-    target_count: int = 6,
-    target_duration: float = 60.0,
-    topic_query: str = "",
-    shuffle_seed: int = 0,
-) -> list[dict]:
-    weights = GENRE_WEIGHTS.get(video_type, GENRE_WEIGHTS["auto"])
-    safe_target_dur = max(15.0, min(120.0, float(target_duration)))
-    topic_terms = [t.lower() for t in re.findall(r"[a-zA-Z0-9]{2,}", topic_query or "")]
-
-    rng = random.Random(shuffle_seed) if shuffle_seed else None
-    pool = list(candidates)
-    if total_duration > 15.0:
-        desired_windows = max(16, target_count * 5)
-        scan_step = max(9.0, total_duration / desired_windows)
-        t = rng.uniform(0.0, min(scan_step, max(1.0, total_duration * 0.15))) if rng else 0.0
-        while t < total_duration - 10.0:
-            snippet = " ".join(w["word"] for w in words if t <= w["start"] <= t + 14.0)[:65]
-            pool.append(
-                {
-                    "title": f"{snippet}..." if snippet else f"Highlight at {int(t // 60)}m{int(t % 60):02d}s",
-                    "start_time": t,
-                    "end_time": min(total_duration, t + safe_target_dur),
-                    "hook_reason": "High audio-visual engagement peak detected across timeline.",
-                    "virality_score": 6,
-                }
-            )
-            t += scan_step
-
-    scored = []
-    for c in pool:
-        st, et = snap_to_sentence_boundaries(
-            words,
-            float(c.get("start_time", 0.0)),
-            float(c.get("end_time", safe_target_dur)),
-            total_duration,
-            target_duration=safe_target_dur,
-        )
-        if et - st < 8.0:
-            continue
-
-        sem_norm = max(0.1, min(1.0, float(c.get("virality_score", 7)) / 10.0))
-        aud_norm = window_signal_score(audio_profile, st, et)
-        mot_norm = window_signal_score(motion_profile, st, et)
-
-        raw_score = (
-            weights["semantic"] * sem_norm
-            + weights["audio"] * aud_norm
-            + weights["motion"] * mot_norm
-        )
-
-        matched_hits = 0
-        if topic_terms:
-            win_words = [w["word"].lower() for w in words if st <= w["start"] <= et]
-            win_text = " ".join(win_words)
-            matched_hits = sum(win_text.count(term) for term in topic_terms)
-            if matched_hits > 0:
-                raw_score += min(0.85, 0.25 + matched_hits * 0.12)
-            else:
-                raw_score *= 0.25
-
-        if total_duration > 180.0 and not topic_terms:
-            if st < 40.0:
-                raw_score *= 0.72
-            elif et > total_duration - 25.0:
-                raw_score *= 0.78
-
-        if rng is not None:
-            raw_score = raw_score * rng.uniform(0.72, 1.28)
-
-        final_10 = max(1, min(10, int(round(raw_score * 10.0))))
-        reason = str(c.get("hook_reason", "")).strip()[:160] or "Strong multi-modal engagement peak."
-        if topic_terms and matched_hits > 0:
-            reason = f"Matches '{topic_query.strip()}' ({matched_hits} mentions) • {reason}"[:160]
-
-        scored.append(
-            {
-                "title": str(c.get("title", "")).strip()[:85] or "Key Highlight",
-                "start_time": st,
-                "end_time": et,
-                "hook_reason": reason,
-                "virality_score": final_10,
-                "_rank": raw_score,
-                "_hits": matched_hits,
-            }
-        )
-
-    if topic_terms:
-        scored = [s for s in scored if s["_hits"] > 0] or scored
-
-    min_gap = 12.0 if (target_count >= 12 or safe_target_dur <= 35.0) else 22.0
-    selected = []
-    used_starts = []
-
-    if not topic_terms:
-        num_zones = min(target_count, max(1, int(total_duration // max(30.0, safe_target_dur))))
-        zone_len = total_duration / max(1, num_zones)
-        for z in range(num_zones):
-            z_start = z * zone_len
-            z_end = (z + 1) * zone_len
-            zone_items = [
-                item
-                for item in scored
-                if z_start <= item["start_time"] < z_end
-                and not any(abs(item["start_time"] - u) < min_gap for u in used_starts)
+    folder = row["folder_name"] or row["id"]
+    proj_dir = STORAGE / folder
+    video_url = ""
+    if proj_dir.exists():
+        src_file = None
+        try:
+            src_file = resolve_source_media(proj_dir)
+        except Exception:
+            media_candidates = [
+                f for f in proj_dir.iterdir()
+                if f.is_file()
+                and f.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".mp3", ".wav", ".m4a"}
+                and not f.name.startswith("clip_")
+                and not f.name.startswith(".tmp_")
             ]
-            if zone_items:
-                best_in_zone = max(zone_items, key=lambda x: x["_rank"])
-                used_starts.append(best_in_zone["start_time"])
-                selected.append(best_in_zone)
-
-    for item in sorted(scored, key=lambda x: x["_rank"], reverse=True):
-        if len(selected) >= target_count:
-            break
-        if not any(abs(item["start_time"] - u) < min_gap for u in used_starts):
-            used_starts.append(item["start_time"])
-            selected.append(item)
-
-    selected.sort(key=lambda x: x["_rank"], reverse=True)
-    for item in selected:
-        item.pop("_rank", None)
-        item.pop("_hits", None)
-    return selected[:target_count]
-
-
-def analyze_clip_engagement(
-    words: list[dict],
-    clip_start: float,
-    clip_end: float,
-    clip_title: str,
-    aspect_ratio: str,
-    framing_mode: str,
-    show_hook_banner: bool,
-    audio_profile: list[tuple[float, float]],
-    motion_profile: list[tuple[float, float]],
-) -> dict:
-    duration = max(1.0, clip_end - clip_start)
-    clip_words = [
-        w
-        for w in words
-        if not w.get("deleted") and w["end"] > clip_start and w["start"] < clip_end
-    ]
-
-    first_word_delay = (clip_words[0]["start"] - clip_start) if clip_words else 3.0
-    speech_start_score = max(0.0, min(1.0, 1.0 - (max(0.0, first_word_delay - 0.25) / 2.5)))
-    hook_audio = window_signal_score(audio_profile, clip_start, min(clip_end, clip_start + 3.5))
-    hook_motion = window_signal_score(motion_profile, clip_start, min(clip_end, clip_start + 3.5))
-    banner_bonus = 0.12 if (show_hook_banner and clip_title.strip()) else 0.0
-    hook_score = min(1.0, (0.45 * speech_start_score) + (0.25 * hook_audio) + (0.18 * hook_motion) + banner_bonus)
-
-    word_count = len(clip_words)
-    wpm = round((word_count / duration) * 60.0, 1)
-    if 135 <= wpm <= 175:
-        pace_score = 1.0
-    elif wpm < 135:
-        pace_score = max(0.35, wpm / 135.0)
-    else:
-        pace_score = max(0.55, 1.0 - ((wpm - 175.0) / 140.0))
-
-    dead_air_sec = 0.0
-    for i in range(1, len(clip_words)):
-        gap = clip_words[i]["start"] - clip_words[i - 1]["end"]
-        if gap > 0.65:
-            dead_air_sec += gap
-    dead_air_pct = round(min(100.0, (dead_air_sec / duration) * 100.0), 1)
-    silence_score = max(0.2, 1.0 - (dead_air_pct / 35.0))
-    mid_motion = window_signal_score(motion_profile, clip_start, clip_end)
-    retention_score = min(1.0, (0.45 * pace_score) + (0.35 * silence_score) + (0.20 * mid_motion))
-
-    last_word = clip_words[-1]["word"] if clip_words else ""
-    clean_ending = 1.0 if last_word.endswith((".", "?", "!")) else 0.72
-    ideal_len_score = 1.0 if 24.0 <= duration <= 62.0 else (0.85 if duration <= 90.0 else 0.68)
-    title_hook_words = len(re.findall(r"\b(how|why|secret|mistake|best|stop|never|truth|fast|step|vs|top|\d+)\b", clip_title.lower()))
-    curiosity_boost = min(0.20, title_hook_words * 0.07)
-    share_score = min(1.0, (0.45 * clean_ending) + (0.35 * ideal_len_score) + curiosity_boost + 0.12)
-
-    ig_format = 1.0 if aspect_ratio == "9:16" else (0.92 if aspect_ratio == "4:5" else (0.82 if aspect_ratio == "1:1" else 0.45))
-    yt_format = 1.0 if (aspect_ratio == "9:16" and duration <= 60.5) else (0.78 if aspect_ratio == "9:16" else (0.60 if aspect_ratio == "1:1" else 0.50))
-    if framing_mode == "audiogram":
-        ig_format *= 0.86
-        yt_format *= 0.84
-
-    ig_pct = max(35, min(98, int(round((0.32 * hook_score + 0.28 * retention_score + 0.25 * share_score + 0.15 * ig_format) * 100))))
-    yt_pct = max(35, min(98, int(round((0.30 * hook_score + 0.33 * retention_score + 0.22 * share_score + 0.15 * yt_format) * 100))))
-    overall_pct = int(round((ig_pct + yt_pct) / 2.0))
-
-    if aspect_ratio == "4:5":
-        recommended_use = "Instagram Feed Post / Carousel Cover"
-    elif aspect_ratio == "1:1":
-        recommended_use = "Instagram Square Post & LinkedIn"
-    elif aspect_ratio == "16:9":
-        recommended_use = "YouTube Standard / Community Video"
-    elif ig_pct >= yt_pct + 3:
-        recommended_use = "Instagram Reels (Primary) + YT Shorts"
-    elif yt_pct >= ig_pct + 3:
-        recommended_use = "YouTube Shorts (Primary) + IG Reels"
-    else:
-        recommended_use = "Both Instagram Reels & YouTube Shorts"
-
-    tips = []
-    if first_word_delay > 1.0:
-        tips.append(f"Trim {first_word_delay:.1f}s of silence at start to boost 3s Hook Hold.")
-    if dead_air_pct > 12.0:
-        tips.append(f"{dead_air_pct}% dead-air pauses detected — lower Silence Slider or trim pauses.")
-    if wpm < 120:
-        tips.append(f"Pace is {wpm} WPM (slow for Shorts/Reels) — tighter cuts will lift retention.")
-    if aspect_ratio != "9:16":
-        tips.append(f"Exported in {aspect_ratio} (great for IG Feed Posts); use 9:16 for Reels/Shorts algorithm reach.")
-    if not show_hook_banner:
-        tips.append("Enable 3.5s Hook Banner to stop fast scrollers in the first 3 seconds.")
-    if not tips:
-        tips.append("Strong 3s hook onset, tight speech pacing, and clean sentence ending for loop rewatches.")
+            if media_candidates:
+                src_file = media_candidates[0]
+        if src_file and src_file.exists():
+            video_url = f"http://127.0.0.1:8000/files/{folder}/{src_file.name}"
 
     return {
-        "overall_pct": overall_pct,
-        "instagram_pct": ig_pct,
-        "youtube_pct": yt_pct,
-        "hook_3s_pct": int(round(hook_score * 100)),
-        "retention_pct": int(round(retention_score * 100)),
-        "shareability_pct": int(round(share_score * 100)),
-        "wpm": wpm,
-        "dead_air_pct": dead_air_pct,
-        "recommended_use": recommended_use,
-        "tip": tips[0],
+        "id": row["id"],
+        "folder_name": folder,
+        "filename": row["filename"] or folder,
+        "source_url": row["source_url"] or "",
+        "detected_type": row["detected_type"] or "auto",
+        "status": row["status"] or "ready",
+        "video_url": video_url,
+        "words": json.loads(row["transcript_json"] or "[]"),
+        "clips": json.loads(row["clips_json"] or "[]"),
     }
 
 
-def format_ass_time(seconds: float) -> str:
-    sec = max(0.0, seconds)
-    h = int(sec // 3600)
-    m = int((sec % 3600) // 60)
-    s = int(sec % 60)
-    cs = int(round((sec - int(sec)) * 100))
-    if cs >= 100:
-        cs = 99
-    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+@app.delete("/api/projects/{project_id}")
+def delete_project_item(project_id: str):
+    with get_db() as conn:
+        row = conn.execute("SELECT folder_name FROM projects WHERE id=?", (project_id,)).fetchone()
+        conn.execute("DELETE FROM projects WHERE id=?", (project_id,))
+        conn.commit()
+    if row and row["folder_name"]:
+        proj_dir = STORAGE / row["folder_name"]
+        if proj_dir.exists() and proj_dir.is_dir():
+            shutil.rmtree(proj_dir, ignore_errors=True)
+    return {"deleted": True, "id": project_id}
+
+
+def _ass_timestamp(sec: float) -> str:
+    s = max(0.0, float(sec))
+    h = int(s // 3600)
+    m = int((s % 3600) // 60)
+    rem = s - (h * 3600 + m * 60)
+    return f"{h}:{m:02d}:{rem:05.2f}"
 
 
 def build_ass_subtitles(
     words: list[dict],
     clip_start: float,
     clip_end: float,
-    out_ass: Path,
-    style: CaptionStyle,
+    ass_path: Path,
+    caption_style=None,
     clip_title: str = "",
     margin_v: int = 340,
 ):
-    highlight_bgr = ASS_COLORS.get(style.highlight_color, "&H0000FFFF&")
-    font = style.font_name or "Arial"
-    safe_margin_v = max(60, min(1600, int(margin_v)))
-    header = f"""[Script Info]
-ScriptType: v4.00+
-PlayResX: 1080
-PlayResY: 1920
+    """
+    Generates word-by-word tracked .ass captions where each spoken word highlights
+    in real time at its exact [start, end] timestamp inside a 4-word rolling line.
+    """
+    color_map = {
+        "yellow": "&H0000FFFF",
+        "cyan": "&H00FFFF00",
+        "green": "&H0000FF66",
+        "pink": "&H00B469FF",
+        "orange": "&H0000A5FF",
+        "white": "&H00FFFFFF",
+    }
+    hl_key = (getattr(caption_style, "highlight_color", "yellow") or "yellow").lower()
+    hl_bgr = color_map.get(hl_key, "&H0000FFFF")
+    font_name = getattr(caption_style, "font_name", "Arial") or "Arial"
+    uppercase = bool(getattr(caption_style, "uppercase", False))
+    show_banner = bool(getattr(caption_style, "show_hook_banner", True))
+    power_words = bool(getattr(caption_style, "power_words", True))
 
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font},66,&H00FFFFFF&,&H000000FF&,&H00000000&,&H80000000&,-1,0,0,0,100,100,0,0,1,4,2,2,60,60,{safe_margin_v},1
-Style: HookBanner,{font},52,&H0000FFFF&,&H000000FF&,&H00000000&,&HC0000000&,-1,0,0,0,100,100,0,0,3,6,0,8,70,70,190,1
+    header = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        "PlayResX: 1080\n"
+        "PlayResY: 1920\n"
+        "WrapStyle: 2\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,{font_name},72,&H00FFFFFF,{hl_bgr},&H00000000,&H80000000,"
+        f"-1,0,0,0,100,100,0,0,1,5,2,2,60,60,{int(margin_v)},1\n"
+        f"Style: Banner,{font_name},54,&H00000000,&H00000000,{hl_bgr},{hl_bgr},"
+        "-1,0,0,0,100,100,0,0,3,14,0,8,80,80,190,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
 
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
-    lines = [header]
-
-    if style.show_hook_banner and clip_title.strip():
-        banner_end = min(3.5, max(1.5, clip_end - clip_start))
-        clean_banner = clip_title.strip().upper()[:54].replace("{", "").replace("}", "")
-        lines.append(
-            f"Dialogue: 1,0:00:00.00,{format_ass_time(banner_end)},HookBanner,,0,0,0,,{clean_banner}"
+    events: list[str] = []
+    dur = max(1.0, float(clip_end) - float(clip_start))
+    if show_banner and clip_title.strip():
+        clean_title = clip_title.strip().replace("\n", " ")
+        if uppercase:
+            clean_title = clean_title.upper()
+        banner_end = min(dur, 3.5)
+        events.append(
+            f"Dialogue: 1,0:00:00.00,{_ass_timestamp(banner_end)},Banner,,0,0,0,,{clean_title}"
         )
 
     clip_words = [
-        w
-        for w in words
-        if not w.get("deleted") and w["end"] > clip_start and w["start"] < clip_end
+        w for w in (words or [])
+        if not w.get("deleted")
+        and float(w.get("end", 0.0)) > clip_start
+        and float(w.get("start", 0.0)) < clip_end
+        and str(w.get("word", "")).strip()
     ]
 
     power_re = re.compile(
-        r"(\d+|%|[$₹€£]|secret|mistake|never|always|fast|best|stop|why|how|free|pro|truth|now|hack|proven)",
-        re.I,
+        r"\b(insane|crazy|never|secret|clutch|scary|dead|die|boss|omg|wtf|best|worst|massive|win|won|no way|legendary|kill|headshot)\b",
+        re.IGNORECASE,
     )
 
     chunk_size = 4
-    for idx in range(0, len(clip_words), chunk_size):
-        group = clip_words[idx : idx + chunk_size]
-        for active_idx, active_word in enumerate(group):
-            ev_start = max(0.0, active_word["start"] - clip_start)
-            if active_idx + 1 < len(group):
-                ev_end = max(ev_start + 0.08, group[active_idx + 1]["start"] - clip_start)
+    for i in range(0, len(clip_words), chunk_size):
+        chunk = clip_words[i : i + chunk_size]
+        if not chunk:
+            continue
+
+        # Emit one timed Dialogue event per word so the active spoken word highlights dynamically
+        for active_idx, active_w in enumerate(chunk):
+            w_start = max(0.0, float(active_w["start"]) - clip_start)
+            if active_idx + 1 < len(chunk):
+                next_start = max(w_start + 0.08, float(chunk[active_idx + 1]["start"]) - clip_start)
+                w_end = min(dur, next_start)
             else:
-                ev_end = max(ev_start + 0.12, active_word["end"] - clip_start)
+                w_end = max(w_start + 0.12, min(dur, float(active_w["end"]) - clip_start))
 
-            line_parts = []
-            for j, w in enumerate(group):
-                raw_w = w["word"]
-                is_power = style.power_words and bool(power_re.search(raw_w))
-                txt = raw_w.upper() if (style.uppercase or is_power) else raw_w
+            if w_end <= w_start:
+                continue
+
+            rendered_words = []
+            for j, w in enumerate(chunk):
+                tok = str(w["word"]).strip()
+                if uppercase:
+                    tok = tok.upper()
+                is_power = power_words and bool(power_re.search(tok))
                 if j == active_idx:
-                    if is_power:
-                        line_parts.append(
-                            r"{\fscx122\fscy122\c" + highlight_bgr + "}" + txt + r"{\fscx100\fscy100\c&H00FFFFFF&}"
-                        )
-                    else:
-                        line_parts.append(r"{\c" + highlight_bgr + "}" + txt + r"{\c&H00FFFFFF&}")
+                    # Active spoken word: bright highlight color + crisp pop scale
+                    rendered_words.append(
+                        f"{{\\c{hl_bgr}\\fscx112\\fscy112}}{tok}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}"
+                    )
+                elif is_power:
+                    rendered_words.append(f"{{\\c{hl_bgr}}}{tok}{{\\c&H00FFFFFF&}}")
                 else:
-                    if is_power:
-                        line_parts.append(r"{\c&H0066FFFF&}" + txt + r"{\c&H00FFFFFF&}")
-                    else:
-                        line_parts.append(txt)
+                    rendered_words.append(tok)
 
-            dialogue_text = " ".join(line_parts)
-            lines.append(
-                f"Dialogue: 0,{format_ass_time(ev_start)},{format_ass_time(ev_end)},Default,,0,0,0,,{dialogue_text}"
+            events.append(
+                f"Dialogue: 0,{_ass_timestamp(w_start)},{_ass_timestamp(w_end)},Default,,0,0,0,,{' '.join(rendered_words)}"
             )
 
-    out_ass.write_text("\n".join(lines), encoding="utf-8")
-
-
-# -------------------- Background Processing Pipeline --------------------
-
-def process_video_pipeline(
-    project_id: str,
-    video_path: Path,
-    video_type: str = "auto",
-    clip_count: int = 6,
-    target_duration: int = 60,
-):
-    try:
-        proj_dir = video_path.parent
-        wav_path = proj_dir / "audio.wav"
-
-        set_project_status(project_id, "Extracting audio track...")
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-i", str(video_path),
-                "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1",
-                str(wav_path),
-            ],
-            check=True,
-        )
-
-        set_project_status(project_id, "Transcribing & translating to English (Whisper)...")
-        try:
-            model = WhisperModel("small", device="cuda", compute_type="int8")
-        except Exception as cuda_err:
-            print(f"[{project_id}] CUDA Whisper unavailable ({cuda_err}); falling back to CPU int8...", flush=True)
-            set_project_status(project_id, "Transcribing on CPU fallback (Whisper int8)...")
-            model = WhisperModel("small", device="cpu", compute_type="int8")
-
-        segments, _ = model.transcribe(str(wav_path), task="translate", word_timestamps=True)
-        words = []
-        for seg in segments:
-            if seg.words:
-                for w in seg.words:
-                    words.append(
-                        {
-                            "word": w.word.strip(),
-                            "start": round(float(w.start), 2),
-                            "end": round(float(w.end), 2),
-                            "deleted": False,
-                        }
-                    )
-
-        set_project_status(project_id, "Analyzing audio & visual engagement across full video...")
-        total_duration = get_video_duration(video_path)
-        audio_profile = compute_audio_rms_profile(wav_path)
-        motion_profile = compute_visual_motion_profile(video_path)
-        detected_type = detect_video_genre(words, motion_profile) if video_type == "auto" else video_type
-
-        set_project_status(project_id, "Finding viral highlights with local AI (Ollama)...")
-        transcript_excerpt = " ".join(w["word"] for w in words[:900])
-        ai_candidates = []
-        try:
-            prompt = (
-                "Extract 5 viral short-form video clip ideas from this transcript. "
-                "Return ONLY valid JSON array of objects with keys: title, start_time (float seconds), "
-                "end_time (float seconds), hook_reason, virality_score (1-10).\n\n"
-                f"Transcript:\n{transcript_excerpt}"
-            )
-            resp = ollama.chat(
-                model="qwen2.5:3b",
-                messages=[{"role": "user", "content": prompt}],
-            )
-            raw_ai = resp["message"]["content"]
-            match = re.search(r"\[[\s\S]*\]", raw_ai)
-            if match:
-                ai_candidates = json.loads(match.group(0))
-        except Exception as ai_err:
-            print(f"[{project_id}] Ollama candidate extraction skipped ({ai_err}); using signal scan.", flush=True)
-
-        clips = select_full_video_clips(
-            ai_candidates,
-            total_duration,
-            words,
-            audio_profile,
-            motion_profile,
-            video_type=detected_type,
-            target_count=max(1, min(25, clip_count)),
-            target_duration=target_duration,
-        )
-
-        signals_dump = json.dumps(
-            {
-                "total_duration": total_duration,
-                "audio_profile": audio_profile,
-                "motion_profile": motion_profile,
-                "candidates": ai_candidates,
-                "video_type": detected_type,
-            }
-        )
-
-        with get_db() as conn:
-            conn.execute(
-                """
-                UPDATE projects
-                SET status=?, transcript_json=?, clips_json=?, detected_type=?, signals_json=?
-                WHERE id=?
-                """,
-                ("ready", json.dumps(words), json.dumps(clips), detected_type, signals_dump, project_id),
-            )
-            conn.commit()
-    except Exception as e:
-        print(f"[{project_id}] error: {e}", flush=True)
-        set_project_status(project_id, f"error: {e}")
-
-
-def download_youtube_and_process(
-    project_id: str,
-    url: str,
-    video_type: str = "auto",
-    clip_count: int = 6,
-    target_duration: int = 60,
-):
-    try:
-        set_project_status(project_id, "Fetching video metadata from YouTube...")
-        title_res = subprocess.run(
-            ["yt-dlp", "--no-playlist", "--get-title", url],
-            capture_output=True,
-            text=True,
-        )
-        raw_title = (title_res.stdout or "").strip() or project_id
-        folder_name = sanitize_folder_name(raw_title, project_id)
-        proj_dir = STORAGE / folder_name
-        proj_dir.mkdir(parents=True, exist_ok=True)
-        out_mp4 = proj_dir / "source.mp4"
-
-        with get_db() as conn:
-            conn.execute(
-                "UPDATE projects SET folder_name=?, filename=?, status=? WHERE id=?",
-                (folder_name, raw_title[:80], "Downloading YouTube video...", project_id),
-            )
-            conn.commit()
-
-        subprocess.run(
-            [
-                "yt-dlp",
-                "--no-playlist",
-                "-f", "bestvideo[vcodec^=avc1][height<=1080]+bestaudio[ext=m4a]/bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-                "--merge-output-format", "mp4",
-                "-o", str(out_mp4),
-                url,
-            ],
-            check=True,
-        )
-        process_video_pipeline(
-            project_id,
-            out_mp4,
-            video_type=video_type,
-            clip_count=clip_count,
-            target_duration=target_duration,
-        )
-    except Exception as e:
-        print(f"[{project_id}] error: {e}", flush=True)
-        set_project_status(project_id, f"error: {e}")
-
-
-# -------------------- API Routes --------------------
-
-@app.get("/api/health")
-def system_health():
-    ffmpeg_ok = False
-    ollama_ok = False
-    try:
-        subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True)
-        ffmpeg_ok = True
-    except Exception:
-        pass
-    try:
-        ollama.list()
-        ollama_ok = True
-    except Exception:
-        pass
-    return {"ffmpeg": ffmpeg_ok, "ollama": ollama_ok}
-
-
-@app.get("/api/brand-logo")
-def get_brand_logo():
-    return {
-        "exists": BRAND_LOGO_PATH.exists(),
-        "logo_url": "http://127.0.0.1:8000/files/brand_logo.png" if BRAND_LOGO_PATH.exists() else None,
-    }
-
-
-@app.post("/api/brand-logo")
-async def upload_brand_logo(file: UploadFile = File(...)):
-    STORAGE.mkdir(parents=True, exist_ok=True)
-    BRAND_LOGO_PATH.write_bytes(await file.read())
-    return {
-        "exists": True,
-        "logo_url": "http://127.0.0.1:8000/files/brand_logo.png",
-    }
-
-
-@app.get("/api/brand-outro")
-def get_brand_outro():
-    return {
-        "exists": BRAND_OUTRO_PATH.exists(),
-        "outro_url": "http://127.0.0.1:8000/files/brand_outro.mp4" if BRAND_OUTRO_PATH.exists() else None,
-    }
-
-
-@app.post("/api/brand-outro")
-async def upload_brand_outro(file: UploadFile = File(...)):
-    STORAGE.mkdir(parents=True, exist_ok=True)
-    BRAND_OUTRO_PATH.write_bytes(await file.read())
-    return {
-        "exists": True,
-        "outro_url": "http://127.0.0.1:8000/files/brand_outro.mp4",
-    }
-
-
-@app.get("/api/music")
-def list_music_tracks():
-    MUSIC_DIR.mkdir(parents=True, exist_ok=True)
-    tracks = [p.name for p in sorted(MUSIC_DIR.iterdir()) if p.suffix.lower() in {".mp3", ".wav", ".m4a"}]
-    return {"tracks": tracks}
-
-
-@app.post("/api/music")
-async def upload_music_track(file: UploadFile = File(...)):
-    MUSIC_DIR.mkdir(parents=True, exist_ok=True)
-    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", file.filename or "bg_track.mp3")
-    dest = MUSIC_DIR / safe_name
-    dest.write_bytes(await file.read())
-    tracks = [p.name for p in sorted(MUSIC_DIR.iterdir()) if p.suffix.lower() in {".mp3", ".wav", ".m4a"}]
-    return {"uploaded": safe_name, "tracks": tracks}
-
-
-@app.get("/api/projects/{project_id}/render-progress")
-def get_render_progress(project_id: str):
-    return RENDER_PROGRESS.get(project_id, {"pct": 0, "stage": "Idle"})
-
-
-@app.get("/api/projects")
-def list_projects():
-    with get_db() as conn:
-        rows = conn.execute(
-            "SELECT id, folder_name, filename, status FROM projects ORDER BY rowid DESC LIMIT 25"
-        ).fetchall()
-    return [dict(r) for r in rows]
-
-
-@app.delete("/api/projects/{project_id}")
-def delete_single_project(project_id: str):
-    with get_db() as conn:
-        row = conn.execute("SELECT folder_name FROM projects WHERE id=?", (project_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "Project not found")
-        folder = row["folder_name"] or project_id
-        conn.execute("DELETE FROM projects WHERE id=?", (project_id,))
-        conn.commit()
-
-    proj_dir = STORAGE / folder
-    if proj_dir.exists() and proj_dir.is_dir() and proj_dir.resolve() != STORAGE.resolve():
-        shutil.rmtree(proj_dir, ignore_errors=True)
-    return {"deleted": project_id}
-
-
-@app.delete("/api/projects")
-def clear_all_projects():
-    with get_db() as conn:
-        rows = conn.execute("SELECT id, folder_name FROM projects").fetchall()
-        conn.execute("DELETE FROM projects")
-        conn.commit()
-
-    for r in rows:
-        folder = r["folder_name"] or r["id"]
-        proj_dir = STORAGE / folder
-        if proj_dir.exists() and proj_dir.is_dir() and proj_dir.resolve() != STORAGE.resolve():
-            shutil.rmtree(proj_dir, ignore_errors=True)
-    return {"cleared": len(rows)}
-
-
-@app.post("/api/upload")
-async def upload_video(
-    background_tasks: BackgroundTasks,
-    file: UploadFile = File(...),
-    video_type: str = "auto",
-    clip_count: int = 6,
-    target_duration: int = 60,
-):
-    project_id = str(uuid.uuid4())[:8]
-    folder_name = sanitize_folder_name(file.filename or "upload", project_id)
-    proj_dir = STORAGE / folder_name
-    proj_dir.mkdir(parents=True, exist_ok=True)
-
-    ext = Path(file.filename or "source.mp4").suffix.lower()
-    if ext not in {".mp4", ".mov", ".mkv", ".mp3", ".wav", ".m4a"}:
-        ext = ".mp4"
-    media_path = proj_dir / ("source.mp4" if ext in {".mp4", ".mov", ".mkv"} else f"source{ext}")
-    media_path.write_bytes(await file.read())
-
-    with get_db() as conn:
-        conn.execute(
-            "INSERT INTO projects (id, folder_name, filename, status, transcript_json, clips_json) VALUES (?, ?, ?, ?, ?, ?)",
-            (project_id, folder_name, file.filename or "upload.mp4", "Queued...", "[]", "[]"),
-        )
-        conn.commit()
-
-    background_tasks.add_task(
-        process_video_pipeline, project_id, media_path, video_type, clip_count, target_duration
-    )
-    return {"project_id": project_id, "folder_name": folder_name}
-
-
-@app.post("/api/import-url")
-def import_url(background_tasks: BackgroundTasks, req: ImportUrlRequest):
-    canonical_key = extract_canonical_media_key(req.url)
-    safe_count = max(1, min(25, int(req.clip_count)))
-
-    with get_db() as conn:
-        existing = conn.execute(
-            "SELECT * FROM projects WHERE source_url=? OR filename=? ORDER BY rowid DESC LIMIT 1",
-            (canonical_key, req.url.strip()),
-        ).fetchone()
-
-        if existing:
-            ex_id = existing["id"]
-            ex_folder = existing["folder_name"] or ex_id
-            ex_dir = STORAGE / ex_folder
-            ex_media = resolve_source_media(ex_dir)
-
-            if existing["status"] == "ready" and ex_media.exists():
-                if existing["signals_json"]:
-                    sig = json.loads(existing["signals_json"])
-                    new_clips = select_full_video_clips(
-                        sig.get("candidates", []),
-                        sig.get("total_duration", get_video_duration(ex_media)),
-                        json.loads(existing["transcript_json"]),
-                        sig.get("audio_profile", []),
-                        sig.get("motion_profile", []),
-                        video_type=sig.get("video_type", "auto"),
-                        target_count=safe_count,
-                        target_duration=req.target_duration,
-                    )
-                    conn.execute("UPDATE projects SET clips_json=? WHERE id=?", (json.dumps(new_clips), ex_id))
-                    conn.commit()
-                return {"project_id": ex_id, "folder_name": ex_folder, "reused": True, "status": "ready"}
-
-            if ex_media.exists() and ex_media.stat().st_size > 50_000:
-                conn.execute("UPDATE projects SET status=? WHERE id=?", ("Resuming from cached video...", ex_id))
-                conn.commit()
-                background_tasks.add_task(
-                    process_video_pipeline, ex_id, ex_media, req.video_type, safe_count, req.target_duration
-                )
-                return {"project_id": ex_id, "folder_name": ex_folder, "reused": True, "status": "processing"}
-
-        project_id = str(uuid.uuid4())[:8]
-        conn.execute(
-            "INSERT INTO projects (id, folder_name, filename, status, transcript_json, clips_json, source_url) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (project_id, project_id, req.url, "Queued download...", "[]", "[]", canonical_key),
-        )
-        conn.commit()
-
-    background_tasks.add_task(
-        download_youtube_and_process, project_id, req.url, req.video_type, safe_count, req.target_duration
-    )
-    return {"project_id": project_id, "reused": False, "status": "queued"}
-
-
-@app.get("/api/projects/{project_id}")
-def get_project(project_id: str):
-    with get_db() as conn:
-        row = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "Project not found")
-
-    folder = row["folder_name"] or row["id"]
-    proj_dir = STORAGE / folder
-    media_file = resolve_source_media(proj_dir)
-    mtime = int(media_file.stat().st_mtime) if media_file.exists() else 0
-    return {
-        "id": row["id"],
-        "folder_name": folder,
-        "filename": row["filename"],
-        "status": row["status"],
-        "detected_type": row["detected_type"] or "auto",
-        "video_url": f"http://127.0.0.1:8000/files/{folder}/{media_file.name}?t={mtime}",
-        "words": json.loads(row["transcript_json"] or "[]"),
-        "clips": json.loads(row["clips_json"] or "[]"),
-    }
-
-
-@app.post("/api/projects/{project_id}/rerank")
-def rerank_clips(project_id: str, req: RerankRequest):
-    with get_db() as conn:
-        row = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "Project not found")
-
-    folder = row["folder_name"] or row["id"]
-    proj_dir = STORAGE / folder
-    source_path = resolve_source_media(proj_dir)
-    wav_path = proj_dir / "audio.wav"
-    words = json.loads(row["transcript_json"] or "[]")
-    old_clips = json.loads(row["clips_json"] or "[]")
-    safe_count = max(1, min(25, int(req.clip_count)))
-
-    if row["signals_json"]:
-        sig = json.loads(row["signals_json"])
-        total_duration = sig.get("total_duration") or get_video_duration(source_path)
-        audio_profile = sig.get("audio_profile", [])
-        motion_profile = sig.get("motion_profile", [])
-        candidates = sig.get("candidates", old_clips)
-        vtype = sig.get("video_type", "auto")
-    else:
-        total_duration = get_video_duration(source_path)
-        audio_profile = compute_audio_rms_profile(wav_path) if wav_path.exists() else []
-        motion_profile = compute_visual_motion_profile(source_path)
-        candidates = old_clips
-        vtype = "auto"
-
-    new_clips = select_full_video_clips(
-        candidates,
-        total_duration,
-        words,
-        audio_profile,
-        motion_profile,
-        video_type=vtype,
-        target_count=safe_count,
-        target_duration=req.target_duration,
-        topic_query=req.topic_query,
-        shuffle_seed=int(req.shuffle_seed),
-    )
-
-    with get_db() as conn:
-        if not row["signals_json"]:
-            sig_dump = json.dumps(
-                {
-                    "total_duration": total_duration,
-                    "audio_profile": audio_profile,
-                    "motion_profile": motion_profile,
-                    "candidates": candidates,
-                    "video_type": vtype,
-                }
-            )
-            conn.execute(
-                "UPDATE projects SET clips_json=?, signals_json=? WHERE id=?",
-                (json.dumps(new_clips), sig_dump, project_id),
-            )
-        else:
-            conn.execute("UPDATE projects SET clips_json=? WHERE id=?", (json.dumps(new_clips), project_id))
-        conn.commit()
-
-    return {"clips": new_clips}
-
-
-@app.post("/api/projects/{project_id}/words")
-def update_words(project_id: str, req: UpdateWordsRequest):
-    with get_db() as conn:
-        conn.execute("UPDATE projects SET transcript_json=? WHERE id=?", (json.dumps(req.words), project_id))
-        conn.commit()
-    return {"ok": True}
-
-
-@app.post("/api/projects/{project_id}/clips")
-def update_clips(project_id: str, req: UpdateClipsRequest):
-    with get_db() as conn:
-        conn.execute("UPDATE projects SET clips_json=? WHERE id=?", (json.dumps(req.clips), project_id))
-        conn.commit()
-    return {"ok": True}
-
-
-@app.get("/api/projects/{project_id}/export-subtitles/{fmt}")
-def export_subtitles(project_id: str, fmt: str):
-    from fastapi.responses import PlainTextResponse
-
-    with get_db() as conn:
-        row = conn.execute("SELECT transcript_json FROM projects WHERE id=?", (project_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "Project not found")
-
-    words = [w for w in json.loads(row["transcript_json"] or "[]") if not w.get("deleted")]
-    fmt_clean = fmt.lower().strip()
-
-    if fmt_clean == "txt":
-        return PlainTextResponse(" ".join(w["word"] for w in words))
-
-    def fmt_ts(sec: float, sep: str) -> str:
-        h = int(sec // 3600)
-        m = int((sec % 3600) // 60)
-        s = int(sec % 60)
-        ms = int(round((sec - int(sec)) * 1000))
-        return f"{h:02d}:{m:02d}:{s:02d}{sep}{ms:03d}"
-
-    blocks = ["WEBVTT\n"] if fmt_clean == "vtt" else []
-    sep = "." if fmt_clean == "vtt" else ","
-    chunk = 7
-    idx = 1
-    for i in range(0, len(words), chunk):
-        grp = words[i : i + chunk]
-        st = fmt_ts(grp[0]["start"], sep)
-        et = fmt_ts(grp[-1]["end"], sep)
-        text = " ".join(w["word"] for w in grp)
-        if fmt_clean == "srt":
-            blocks.append(f"{idx}\n{st} --> {et}\n{text}\n")
-        else:
-            blocks.append(f"{st} --> {et}\n{text}\n")
-        idx += 1
-
-    return PlainTextResponse("\n".join(blocks))
-
-
-@app.post("/api/projects/{project_id}/export-text-cut")
-def export_text_cut(project_id: str, req: ExportTextCutRequest):
-    with get_db() as conn:
-        row = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "Project not found")
-
-    folder = row["folder_name"] or row["id"]
-    proj_dir = STORAGE / folder
-    source_path = resolve_source_media(proj_dir)
-    out_path = proj_dir / "edited_clean_cut.mp4"
-
-    kept_words = [w for w in req.words if not w.get("deleted")]
-    if not kept_words:
-        raise HTTPException(400, "Cannot export when all words are deleted.")
-
-    segments: list[tuple[float, float]] = []
-    cur_start = max(0.0, kept_words[0]["start"] - 0.1)
-    cur_end = kept_words[0]["end"] + 0.1
-    for w in kept_words[1:]:
-        gap = w["start"] - cur_end
-        if gap <= req.silence_threshold:
-            cur_end = w["end"] + 0.1
-        else:
-            segments.append((round(cur_start, 2), round(cur_end, 2)))
-            cur_start = max(0.0, w["start"] - 0.1)
-            cur_end = w["end"] + 0.1
-    segments.append((round(cur_start, 2), round(cur_end, 2)))
-
-    fc_parts = []
-    concat_inputs = []
-    audio_filter = ",highpass=f=80,lowpass=f=12000,loudnorm=I=-14:TP=-1.5:LRA=11" if req.clean_audio else ""
-    for i, (st, et) in enumerate(segments):
-        fc_parts.append(f"[0:v]trim=start={st}:end={et},setpts=PTS-STARTPTS[v{i}]")
-        fc_parts.append(f"[0:a]atrim=start={st}:end={et},asetpts=PTS-STARTPTS{audio_filter}[a{i}]")
-        concat_inputs.append(f"[v{i}][a{i}]")
-
-    fc_parts.append(f"{''.join(concat_inputs)}concat=n={len(segments)}:v=1:a=1[outv][outa]")
-    filter_complex = ";".join(fc_parts)
-
-    base_cut_cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-i", str(source_path),
-        "-filter_complex", filter_complex,
-        "-map", "[outv]", "-map", "[outa]",
-    ]
-    try:
-        subprocess.run(
-            base_cut_cmd
-            + [
-                "-c:v", "h264_nvenc", "-preset", "p5", "-cq", "19", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out_path),
-            ],
-            check=True,
-        )
-    except subprocess.CalledProcessError:
-        subprocess.run(
-            base_cut_cmd
-            + [
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out_path),
-            ],
-            check=True,
-        )
-
-    return {
-        "edited_url": f"http://127.0.0.1:8000/files/{folder}/edited_clean_cut.mp4",
-        "segments_kept": len(segments),
-    }
+    ass_path.parent.mkdir(parents=True, exist_ok=True)
+    ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+    return ass_path
 
 
 def _get_mode_tag(framing_mode: str) -> str:
-    if framing_mode == "game_split":
-        return "gamesplit"
-    if framing_mode == "pod_split":
-        return "podsplit"
-    if framing_mode == "audiogram":
-        return "wave"
-    if framing_mode == "blur_bg":
-        return "fit"
-    return "crop"
+    mode = (framing_mode or "crop").strip().lower()
+    mapping = {"crop": "crop", "tracked": "crop", "game_split": "game_split", "pod_split": "pod_split", "split": "split", "fit": "fit", "blur": "blur"}
+    return mapping.get(mode, re.sub(r"[^a-z0-9_]+", "_", mode) or "crop")
+
+
+def _ass_timestamp(sec: float) -> str:
+    s = max(0.0, float(sec))
+    h = int(s // 3600)
+    m = int((s % 3600) // 60)
+    rem = s - (h * 3600 + m * 60)
+    return f"{h}:{m:02d}:{rem:05.2f}"
+
+
+def build_ass_subtitles(
+    words: list[dict],
+    clip_start: float,
+    clip_end: float,
+    ass_path: Path,
+    caption_style=None,
+    clip_title: str = "",
+    margin_v: int = 340,
+):
+    """
+    Generates word-by-word tracked .ass captions where each spoken word highlights
+    in real time at its exact [start, end] timestamp inside a 4-word rolling line.
+    """
+    color_map = {
+        "yellow": "&H0000FFFF",
+        "cyan": "&H00FFFF00",
+        "green": "&H0000FF66",
+        "pink": "&H00B469FF",
+        "orange": "&H0000A5FF",
+        "white": "&H00FFFFFF",
+    }
+    hl_key = (getattr(caption_style, "highlight_color", "yellow") or "yellow").lower()
+    hl_bgr = color_map.get(hl_key, "&H0000FFFF")
+    font_name = getattr(caption_style, "font_name", "Arial") or "Arial"
+    uppercase = bool(getattr(caption_style, "uppercase", False))
+    show_banner = bool(getattr(caption_style, "show_hook_banner", True))
+    power_words = bool(getattr(caption_style, "power_words", True))
+
+    header = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        "PlayResX: 1080\n"
+        "PlayResY: 1920\n"
+        "WrapStyle: 2\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,{font_name},72,&H00FFFFFF,{hl_bgr},&H00000000,&H80000000,"
+        f"-1,0,0,0,100,100,0,0,1,5,2,2,60,60,{int(margin_v)},1\n"
+        f"Style: Banner,{font_name},54,&H00000000,&H00000000,{hl_bgr},{hl_bgr},"
+        "-1,0,0,0,100,100,0,0,3,14,0,8,80,80,190,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+
+    events: list[str] = []
+    dur = max(1.0, float(clip_end) - float(clip_start))
+    if show_banner and clip_title.strip():
+        clean_title = clip_title.strip().replace("\n", " ")
+        if uppercase:
+            clean_title = clean_title.upper()
+        banner_end = min(dur, 3.5)
+        events.append(
+            f"Dialogue: 1,0:00:00.00,{_ass_timestamp(banner_end)},Banner,,0,0,0,,{clean_title}"
+        )
+
+    clip_words = [
+        w for w in (words or [])
+        if not w.get("deleted")
+        and float(w.get("end", 0.0)) > clip_start
+        and float(w.get("start", 0.0)) < clip_end
+        and str(w.get("word", "")).strip()
+    ]
+
+    power_re = re.compile(
+        r"\b(insane|crazy|never|secret|clutch|scary|dead|die|boss|omg|wtf|best|worst|massive|win|won|no way|legendary|kill|headshot)\b",
+        re.IGNORECASE,
+    )
+
+    chunk_size = 4
+    for i in range(0, len(clip_words), chunk_size):
+        chunk = clip_words[i : i + chunk_size]
+        if not chunk:
+            continue
+
+        # Emit one timed Dialogue event per word so the active spoken word highlights dynamically
+        for active_idx, active_w in enumerate(chunk):
+            w_start = max(0.0, float(active_w["start"]) - clip_start)
+            if active_idx + 1 < len(chunk):
+                next_start = max(w_start + 0.08, float(chunk[active_idx + 1]["start"]) - clip_start)
+                w_end = min(dur, next_start)
+            else:
+                w_end = max(w_start + 0.12, min(dur, float(active_w["end"]) - clip_start))
+
+            if w_end <= w_start:
+                continue
+
+            rendered_words = []
+            for j, w in enumerate(chunk):
+                tok = str(w["word"]).strip()
+                if uppercase:
+                    tok = tok.upper()
+                is_power = power_words and bool(power_re.search(tok))
+                if j == active_idx:
+                    # Active spoken word: bright highlight color + crisp pop scale
+                    rendered_words.append(
+                        f"{{\\c{hl_bgr}\\fscx112\\fscy112}}{tok}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}"
+                    )
+                elif is_power:
+                    rendered_words.append(f"{{\\c{hl_bgr}}}{tok}{{\\c&H00FFFFFF&}}")
+                else:
+                    rendered_words.append(tok)
+
+            events.append(
+                f"Dialogue: 0,{_ass_timestamp(w_start)},{_ass_timestamp(w_end)},Default,,0,0,0,,{' '.join(rendered_words)}"
+            )
+
+    ass_path.parent.mkdir(parents=True, exist_ok=True)
+    ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+    return ass_path
+
+
+def _get_mode_tag(framing_mode: str) -> str:
+    mode = (framing_mode or "crop").strip().lower()
+    mapping = {
+        "crop": "crop",
+        "tracked": "crop",
+        "game_split": "game_split",
+        "pod_split": "pod_split",
+        "split": "split",
+        "fit": "fit",
+        "blur": "blur",
+    }
+    return mapping.get(mode, re.sub(r"[^a-z0-9_]+", "_", mode) or "crop")
+
+
+def window_signal_score(profile: list, start_t: float, end_t: float) -> float:
+    if not profile:
+        return 0.5
+    vals = []
+    for entry in profile:
+        if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            ts, val = float(entry[0]), float(entry[1])
+            if start_t <= ts <= end_t:
+                vals.append(val)
+        elif isinstance(entry, dict):
+            ts = float(entry.get("t", entry.get("time", -1.0)))
+            val = float(entry.get("v", entry.get("score", entry.get("rms", 0.5))))
+            if start_t <= ts <= end_t:
+                vals.append(val)
+    if not vals:
+        return 0.45
+    return max(0.0, min(1.0, sum(vals) / len(vals)))
+
+
+def generate_cover_thumbnail(video_path: Path, cover_path: Path, title: str = "") -> bool:
+    if not video_path.exists():
+        return False
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-ss", "1.0",
+        "-i", str(video_path),
+        "-vframes", "1",
+        "-q:v", "2",
+        str(cover_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    return res.returncode == 0 and cover_path.exists() and cover_path.stat().st_size > 1000
+
+
+def analyze_clip_engagement(
+    words: list[dict],
+    clip_start: float,
+    clip_end: float,
+    clip_title: str = "",
+    aspect_ratio: str = "9:16",
+    framing_mode: str = "crop",
+    show_hook_banner: bool = True,
+    audio_profile: list | None = None,
+    motion_profile: list | None = None,
+) -> dict:
+    dur = max(1.0, float(clip_end) - float(clip_start))
+    clip_words = [
+        w for w in words
+        if clip_start <= float(w.get("start", 0.0)) <= clip_end and not w.get("deleted")
+    ]
+    wpm = round((len(clip_words) / dur) * 60.0, 1)
+    aud = window_signal_score(audio_profile or [], clip_start, clip_end)
+    mot = window_signal_score(motion_profile or [], clip_start, clip_end)
+
+    pacing = min(99, max(52, int(round(48 + min(34, wpm * 0.24) + aud * 11 + mot * 7))))
+    hook_score = min(99, max(58, int(round(64 + (10 if show_hook_banner else 0) + (8 if clip_title else 0) + aud * 16))))
+    action_intensity = min(99, max(50, int(round((aud * 0.55 + mot * 0.45) * 100))))
+    virality_10 = round(min(9.9, max(6.4, (hook_score * 0.4 + pacing * 0.35 + action_intensity * 0.25) / 10.0)), 1)
+
+    # Gaming Platform Verdict: YouTube Shorts vs Instagram Reels
+    shorts_score = int(round(
+        hook_score * 0.35
+        + action_intensity * 0.35
+        + (22 if 15 <= dur <= 58 else 12)
+        + (8 if aspect_ratio == "9:16" else 0)
+    ))
+    reels_score = int(round(
+        pacing * 0.35
+        + hook_score * 0.30
+        + action_intensity * 0.20
+        + (15 if 12 <= dur <= 45 else 8)
+    ))
+    shorts_score = min(99, max(55, shorts_score))
+    reels_score = min(99, max(55, reels_score))
+
+    if shorts_score >= reels_score:
+        best_platform = "YouTube Shorts"
+        platform_reason = (
+            f"High gaming action & reaction spike ({action_intensity}% intensity, {int(dur)}s) fits YouTube Shorts browse feed."
+        )
+    else:
+        best_platform = "Instagram Reels"
+        platform_reason = (
+            f"Fast commentary pacing ({wpm} WPM, {int(dur)}s) drives strong replays & shares on Instagram Reels."
+        )
+
+    return {
+        "virality_score": virality_10,
+        "wpm": wpm,
+        "pacing_score": pacing,
+        "hook_score": hook_score,
+        "action_intensity": action_intensity,
+        "duration_sec": round(dur, 1),
+        "best_platform": best_platform,
+        "shorts_fit": shorts_score,
+        "reels_fit": reels_score,
+        "platform_reason": platform_reason,
+        "aspect_ratio": aspect_ratio,
+        "framing_mode": framing_mode,
+    }
+
+
+def resolve_source_media(proj_dir: Path) -> Path:
+    if not proj_dir.exists():
+        raise FileNotFoundError(f"Project folder missing: {proj_dir}")
+    for ext in (".mp4", ".mkv", ".webm", ".mov", ".mp3", ".wav", ".m4a"):
+        exact = proj_dir / f"source{ext}"
+        if exact.exists():
+            return exact
+    candidates = [
+        f for f in proj_dir.iterdir()
+        if f.is_file()
+        and f.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".mp3", ".wav", ".m4a"}
+        and not f.name.startswith("clip_")
+        and not f.name.startswith(".tmp_")
+    ]
+    if candidates:
+        return candidates[0]
+    raise FileNotFoundError(f"No source media file found in {proj_dir}")
+
+def ensure_browser_playable_mp4(media_path: Path) -> Path:
+    """
+    Ensures any downloaded/imported video uses H.264 (avc1) video + AAC audio
+    with +faststart so Chrome, Edge, and VS Code previews play video & audio reliably.
+    """
+    if not media_path.exists() or media_path.suffix.lower() in {".mp3", ".wav", ".m4a"}:
+        return media_path
+
+    try:
+        probe = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=codec_name",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(media_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        vcodec = (probe.stdout or "").strip().lower()
+    except Exception:
+        vcodec = ""
+
+    target_mp4 = media_path.with_name("source.mp4")
+    if vcodec == "h264" and media_path.suffix.lower() == ".mp4":
+        if media_path != target_mp4 and not target_mp4.exists():
+            os.replace(media_path, target_mp4)
+            return target_mp4
+        return media_path
+
+    print(f"[media-compat] Transcoding '{media_path.name}' (codec={vcodec or 'unknown'}) to browser-safe H.264/AAC...", flush=True)
+    tmp_fixed = media_path.with_name(".tmp_browser_source.mp4")
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(media_path),
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ac", "2",
+        "-movflags", "+faststart",
+        str(tmp_fixed),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode == 0 and tmp_fixed.exists() and tmp_fixed.stat().st_size > 10000:
+        if media_path != target_mp4 and media_path.exists():
+            media_path.unlink(missing_ok=True)
+        os.replace(tmp_fixed, target_mp4)
+        print(f"[media-compat] Ready: {target_mp4}", flush=True)
+        return target_mp4
+
+    tmp_fixed.unlink(missing_ok=True)
+    return media_path
+
+
+@app.post("/api/open-browser")
+def open_external_browser():
+    webbrowser.open("http://localhost:3000")
+    return {"opened": True, "url": "http://localhost:3000"}
+
+
+@app.post("/api/projects/{project_id}/fix-preview")
+async def fix_project_preview(project_id: str):
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Project not found")
+
+    folder = row["folder_name"] or row["id"]
+    proj_dir = STORAGE / folder
+    if not proj_dir.exists():
+        raise HTTPException(404, "Project storage folder not found")
+
+    src_file = None
+    try:
+        src_file = resolve_source_media(proj_dir)
+    except Exception:
+        cands = [
+            f for f in proj_dir.iterdir()
+            if f.is_file()
+            and f.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}
+            and not f.name.startswith("clip_")
+            and not f.name.startswith(".tmp_")
+        ]
+        if cands:
+            src_file = cands[0]
+
+    if not src_file or not src_file.exists():
+        raise HTTPException(404, "No source video found in storage folder")
+
+    fixed = await asyncio.to_thread(ensure_browser_playable_mp4, src_file)
+    ts = int(time.time())
+    return {
+        "video_url": f"http://127.0.0.1:8000/files/{folder}/{fixed.name}?t={ts}",
+        "filename": fixed.name,
+    }
 
 
 @app.post("/api/projects/{project_id}/render-clip")
@@ -1267,6 +893,7 @@ async def render_clip(project_id: str, req: RenderClipRequest):
 
     folder = row["folder_name"] or row["id"]
     proj_dir = STORAGE / folder
+    clear_render_cancel(project_id, proj_dir)
     source_path = resolve_source_media(proj_dir)
     words = json.loads(row["transcript_json"] or "[]")
 
@@ -1279,10 +906,18 @@ async def render_clip(project_id: str, req: RenderClipRequest):
     out_filename = f"clip_{req.clip_index}_{ratio_tag}_{mode_tag}.mp4"
     out_path = proj_dir / out_filename
     tmp_out_path = proj_dir / f".tmp_{out_filename}"
+    cover_filename = f"clip_{req.clip_index}_{ratio_tag}_{mode_tag}_cover.jpg"
+    cover_path = proj_dir / cover_filename
+
+    track_session_file(project_id, ass_path)
+    track_session_file(project_id, tmp_out_path)
+    track_session_file(project_id, out_path)
+    track_session_file(project_id, cover_path)
 
     is_game_seam = (req.framing_mode == "game_split" and req.split_layout == "gamer")
 
     try:
+        print(f"[render-clip] Start Project={project_id} | Clip=#{req.clip_index} ({req.aspect_ratio}, {req.framing_mode})", flush=True)
         set_render_progress(project_id, 15, f"Building subtitles for Clip #{req.clip_index}...")
         build_ass_subtitles(
             words,
@@ -1313,13 +948,18 @@ async def render_clip(project_id: str, req: RenderClipRequest):
             lambda pct, stg: set_render_progress(project_id, pct, f"Clip #{req.clip_index}: {stg}"),
             30.0,
             88.0,
+            lambda: is_render_cancelled(project_id),
+            lambda p: register_render_proc(project_id, p),
         )
+        if is_render_cancelled(project_id):
+            raise RenderCancelledError("Clip export stopped before finalize.")
+
         os.replace(tmp_out_path, out_path)
 
-        set_render_progress(project_id, 85, f"Generating cover thumbnail for Clip #{req.clip_index}...")
-        cover_filename = f"clip_{req.clip_index}_{ratio_tag}_{mode_tag}_cover.jpg"
-        cover_path = proj_dir / cover_filename
+        set_render_progress(project_id, 90, f"Generating cover thumbnail for Clip #{req.clip_index}...")
         has_cover = await asyncio.to_thread(generate_cover_thumbnail, out_path, cover_path, req.clip_title)
+        if is_render_cancelled(project_id):
+            raise RenderCancelledError("Clip export stopped during cover generation.")
 
         sig = json.loads(row["signals_json"]) if row["signals_json"] else {}
         metrics = analyze_clip_engagement(
@@ -1333,7 +973,9 @@ async def render_clip(project_id: str, req: RenderClipRequest):
             audio_profile=sig.get("audio_profile", []),
             motion_profile=sig.get("motion_profile", []),
         )
+        ACTIVE_SESSION_FILES.pop(project_id, None)
         set_render_progress(project_id, 100, "Complete")
+        print(f"[render-clip] Done Project={project_id} | Saved: {out_path}", flush=True)
         ts = int(time.time())
         return {
             "clip_url": f"http://127.0.0.1:8000/files/{folder}/{out_filename}?t={ts}",
@@ -1341,13 +983,22 @@ async def render_clip(project_id: str, req: RenderClipRequest):
             "filename": out_filename,
             "metrics": metrics,
         }
+    except RenderCancelledError:
+        removed = cleanup_session_files(project_id)
+        set_render_progress(project_id, 0, "Stopped & deleted session files")
+        print(f"[render-clip] CANCELLED Project={project_id} | Cleaned {len(removed)} file(s): {removed}", flush=True)
+        return {"cancelled": True, "deleted_files": removed}
     except Exception as e:
+        cleanup_session_files(project_id)
         set_render_progress(project_id, 0, f"Error: {e}")
-        print(f"[render-clip] failed: {e}", flush=True)
+        print(f"[render-clip] FAILED Project={project_id}: {e}", flush=True)
         raise HTTPException(500, f"Render failed: {e}")
 
 @app.post("/api/projects/{project_id}/render-all")
-def render_all_clips(project_id: str, req: RenderAllRequest):
+async def render_all_clips(project_id: str, req: RenderAllRequest):
+    if not req.clips:
+        raise HTTPException(400, "No clips provided for export.")
+
     with get_db() as conn:
         row = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
     if not row:
@@ -1355,123 +1006,370 @@ def render_all_clips(project_id: str, req: RenderAllRequest):
 
     folder = row["folder_name"] or row["id"]
     proj_dir = STORAGE / folder
+    clear_render_cancel(project_id, proj_dir)
     source_path = resolve_source_media(proj_dir)
     words = json.loads(row["transcript_json"] or "[]")
     sig = json.loads(row["signals_json"]) if row["signals_json"] else {}
 
+    ZIP_EXPORT_ALL_DIR.mkdir(parents=True, exist_ok=True)
+    ZIP_EXPORT_SELECTED_DIR.mkdir(parents=True, exist_ok=True)
+
+    is_selected = (req.export_type or "").strip().lower() == "selected"
+    target_zip_dir = ZIP_EXPORT_SELECTED_DIR if is_selected else ZIP_EXPORT_ALL_DIR
+    zip_subfolder_url = "Export%20Selected" if is_selected else "Export%20All"
+
     ratio_tag = req.aspect_ratio.replace(":", "x")
     mode_tag = _get_mode_tag(req.framing_mode)
-    zip_filename = f"all_clips_{ratio_tag}_{mode_tag}.zip"
-    zip_path = proj_dir / zip_filename
+    ts = int(time.time())
+    prefix = "selected_clips" if is_selected else "all_clips"
+    zip_filename = f"{folder}_{prefix}_{ratio_tag}_{mode_tag}_{ts}.zip"
+    zip_path = target_zip_dir / zip_filename
+    track_session_file(project_id, zip_path)
+
     selected_music = (MUSIC_DIR / req.music_track) if req.music_track else None
     is_game_seam = (req.framing_mode == "game_split" and req.split_layout == "gamer")
 
     rendered_results = []
     total = max(1, len(req.clips))
-    ts = int(time.time())
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for idx, c in enumerate(req.clips, start=1):
-            clip_p0 = ((idx - 1) / total) * 95.0
-            clip_p1 = (idx / total) * 95.0
-            set_render_progress(project_id, int(clip_p0), f"Clip {idx}/{total}: Preparing...")
-            safe_start = max(0.0, float(c.get("start_time", 0.0)))
-            safe_end = max(safe_start + 5.0, float(c.get("end_time", safe_start + 30.0)))
-            ass_path = proj_dir / f"clip_{idx}_{ratio_tag}.ass"
-            out_filename = f"clip_{idx}_{ratio_tag}_{mode_tag}.mp4"
-            out_path = proj_dir / out_filename
-            tmp_out_path = proj_dir / f".tmp_{out_filename}"
 
-            build_ass_subtitles(
-                words,
-                safe_start,
-                safe_end,
-                ass_path,
-                req.caption_style,
-                clip_title=c.get("title", ""),
-                margin_v=(1080 if is_game_seam else 340),
-            )
-            render_tracked_vertical_clip(
-                source_path,
-                ass_path,
-                safe_start,
-                safe_end,
-                tmp_out_path,
-                aspect_ratio=req.aspect_ratio,
-                framing_mode=req.framing_mode,
-                logo_path=BRAND_LOGO_PATH if req.use_logo else None,
-                wave_color=req.caption_style.highlight_color,
-                music_path=selected_music if (selected_music and selected_music.exists()) else None,
-                outro_path=BRAND_OUTRO_PATH if req.use_outro else None,
-                split_layout=req.split_layout,
-                progress_cb=lambda pct, stg, i=idx: set_render_progress(project_id, pct, f"Clip {i}/{total}: {stg}"),
-                pct_start=clip_p0 + (clip_p1 - clip_p0) * 0.15,
-                pct_end=clip_p1,
-            )
-            os.replace(tmp_out_path, out_path)
-            zf.write(out_path, arcname=out_filename)
+    try:
+        print(f"[render-all] Start Project={project_id} | Mode={'Selected' if is_selected else 'All'} | Count={total}", flush=True)
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for idx, c in enumerate(req.clips, start=1):
+                if is_render_cancelled(project_id):
+                    raise RenderCancelledError("Batch render stopped by user.")
 
-            cover_filename = f"clip_{idx}_{ratio_tag}_{mode_tag}_cover.jpg"
-            cover_path = proj_dir / cover_filename
-            has_cover = generate_cover_thumbnail(out_path, cover_path, clip_title=c.get("title", ""))
-            if has_cover:
-                zf.write(cover_path, arcname=cover_filename)
+                orig_idx = int(c.get("_orig_idx", idx - 1))
+                clip_num = orig_idx + 1
+                clip_p0 = ((idx - 1) / total) * 95.0
+                clip_p1 = (idx / total) * 95.0
 
-            metrics = analyze_clip_engagement(
-                words=words,
-                clip_start=safe_start,
-                clip_end=safe_end,
-                clip_title=c.get("title", ""),
-                aspect_ratio=req.aspect_ratio,
-                framing_mode=req.framing_mode,
-                show_hook_banner=req.caption_style.show_hook_banner,
-                audio_profile=sig.get("audio_profile", []),
-                motion_profile=sig.get("motion_profile", []),
-            )
-            rendered_results.append(
-                {
-                    "index": idx - 1,
-                    "url": f"http://127.0.0.1:8000/files/{folder}/{out_filename}?t={ts}",
-                    "cover_url": f"http://127.0.0.1:8000/files/{folder}/{cover_filename}?t={ts}" if has_cover else None,
-                    "ratio": req.aspect_ratio,
-                    "metrics": metrics,
-                }
-            )
+                set_render_progress(project_id, int(clip_p0), f"Clip {idx}/{total} (#{clip_num}): Preparing...")
+                safe_start = max(0.0, float(c.get("start_time", 0.0)))
+                safe_end = max(safe_start + 5.0, float(c.get("end_time", safe_start + 30.0)))
+                ass_path = proj_dir / f"clip_{clip_num}_{ratio_tag}.ass"
+                out_filename = f"clip_{clip_num}_{ratio_tag}_{mode_tag}.mp4"
+                out_path = proj_dir / out_filename
+                tmp_out_path = proj_dir / f".tmp_{out_filename}"
+                cover_filename = f"clip_{clip_num}_{ratio_tag}_{mode_tag}_cover.jpg"
+                cover_path = proj_dir / cover_filename
 
-    set_render_progress(project_id, 100, "Complete")
-    return {
-        "zip_url": f"http://127.0.0.1:8000/files/{folder}/{zip_filename}?t={ts}",
-        "rendered": rendered_results,
-    }
+                track_session_file(project_id, ass_path)
+                track_session_file(project_id, tmp_out_path)
+                track_session_file(project_id, out_path)
+                track_session_file(project_id, cover_path)
+
+                build_ass_subtitles(
+                    words,
+                    safe_start,
+                    safe_end,
+                    ass_path,
+                    req.caption_style,
+                    clip_title=c.get("title", ""),
+                    margin_v=(1080 if is_game_seam else 340),
+                )
+
+                await asyncio.to_thread(
+                    render_tracked_vertical_clip,
+                    source_path,
+                    ass_path,
+                    safe_start,
+                    safe_end,
+                    tmp_out_path,
+                    req.aspect_ratio,
+                    req.framing_mode,
+                    BRAND_LOGO_PATH if req.use_logo else None,
+                    req.caption_style.highlight_color,
+                    selected_music if (selected_music and selected_music.exists()) else None,
+                    BRAND_OUTRO_PATH if req.use_outro else None,
+                    req.split_layout,
+                    lambda pct, stg, i=idx, cn=clip_num: set_render_progress(
+                        project_id, pct, f"Clip {i}/{total} (#{cn}): {stg}"
+                    ),
+                    clip_p0 + (clip_p1 - clip_p0) * 0.15,
+                    clip_p1,
+                    lambda: is_render_cancelled(project_id),
+                    lambda p: register_render_proc(project_id, p),
+                )
+                if is_render_cancelled(project_id):
+                    raise RenderCancelledError("Batch render stopped after clip encode.")
+
+                os.replace(tmp_out_path, out_path)
+                zf.write(out_path, arcname=out_filename)
+
+                has_cover = await asyncio.to_thread(
+                    generate_cover_thumbnail, out_path, cover_path, c.get("title", "")
+                )
+                if has_cover:
+                    zf.write(cover_path, arcname=cover_filename)
+
+                metrics = analyze_clip_engagement(
+                    words=words,
+                    clip_start=safe_start,
+                    clip_end=safe_end,
+                    clip_title=c.get("title", ""),
+                    aspect_ratio=req.aspect_ratio,
+                    framing_mode=req.framing_mode,
+                    show_hook_banner=req.caption_style.show_hook_banner,
+                    audio_profile=sig.get("audio_profile", []),
+                    motion_profile=sig.get("motion_profile", []),
+                )
+                rendered_results.append(
+                    {
+                        "index": orig_idx,
+                        "url": f"http://127.0.0.1:8000/files/{folder}/{out_filename}?t={ts}",
+                        "cover_url": f"http://127.0.0.1:8000/files/{folder}/{cover_filename}?t={ts}" if has_cover else None,
+                        "ratio": req.aspect_ratio,
+                        "metrics": metrics,
+                    }
+                )
+
+        if is_render_cancelled(project_id):
+            raise RenderCancelledError("Batch render stopped before ZIP completion.")
+
+        ACTIVE_SESSION_FILES.pop(project_id, None)
+        set_render_progress(project_id, 100, "ZIP Ready!")
+        print(f"[render-all] Done Project={project_id} | Saved ZIP: {zip_path}", flush=True)
+        return {
+            "zip_url": f"http://127.0.0.1:8000/files/ZIP/{zip_subfolder_url}/{zip_filename}",
+            "zip_folder": f"storage/ZIP/{'Export Selected' if is_selected else 'Export All'}",
+            "rendered": rendered_results,
+        }
+    except RenderCancelledError:
+        removed = cleanup_session_files(project_id)
+        set_render_progress(project_id, 0, "Stopped & deleted session files")
+        print(f"[render-all] CANCELLED Project={project_id} | No ZIP saved | Deleted {len(removed)} session file(s):", flush=True)
+        for r in removed:
+            print(f"[render-all]   Deleted: {r}", flush=True)
+        return {"cancelled": True, "deleted_files": removed}
+    except Exception as e:
+        cleanup_session_files(project_id)
+        set_render_progress(project_id, 0, f"Batch error: {e}")
+        print(f"[render-all] FAILED Project={project_id}: {e}", flush=True)
+        raise HTTPException(500, f"Batch ZIP export failed: {e}")
+
+@app.post("/api/projects/{project_id}/rerank")
+def rerank_project_clips(project_id: str, req: RerankRequest):
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Project not found")
+
+    words = json.loads(row["transcript_json"] or "[]")
+    sig = json.loads(row["signals_json"]) if row["signals_json"] else {}
+    requested_count = max(1, min(20, int(req.clip_count)))
+    target_dur = max(15, min(180, int(req.target_duration)))
+    topic = (req.topic_query or "").strip().lower()
+    seed = int(req.shuffle_seed or 0)
+
+    if not words:
+        return {"clips": []}
+
+    total_dur = float(sig.get("total_duration") or words[-1]["end"])
+    audio_profile = sig.get("audio_profile", [])
+    motion_profile = sig.get("motion_profile", [])
+    detected_type = row["detected_type"] or "auto"
+
+    # Dynamic stride ensures 10, 15, or 20 clips always have enough candidate windows
+    stride = max(6.0, min(target_dur * 0.45, total_dur / max(requested_count * 2.5, 10.0)))
+    candidates = []
+    t = 0.0
+    while t + min(12.0, target_dur * 0.5) <= total_dur:
+        end_t = min(total_dur, t + target_dur)
+        win_words = [w for w in words if t <= w["start"] <= end_t and not w.get("deleted")]
+        text_snip = " ".join(w["word"] for w in win_words).strip()
+
+        aud = window_signal_score(audio_profile, t, end_t) if "window_signal_score" in globals() else 0.5
+        mot = window_signal_score(motion_profile, t, end_t) if "window_signal_score" in globals() else 0.5
+        sem = min(1.0, len(win_words) / max(12.0, target_dur * 1.8))
+
+        if detected_type == "tutorial":
+            score = 0.25 * aud + 0.20 * mot + 0.55 * sem
+        elif detected_type == "vlog":
+            score = 0.40 * aud + 0.45 * mot + 0.15 * sem
+        else:
+            score = 0.40 * aud + 0.35 * mot + 0.25 * sem
+
+        if topic and topic in text_snip.lower():
+            score += 0.65
+
+        if seed > 0:
+            jitter = ((int(t * 13) + seed * 37) % 100) / 350.0
+            score += jitter
+
+        title_words = [w["word"].strip(".,!?") for w in win_words[:7] if w["word"].strip(".,!?")]
+        auto_title = " ".join(title_words).title() if title_words else f"Highlight at {int(t // 60)}:{int(t % 60):02d}"
+
+        candidates.append({
+            "title": auto_title[:64],
+            "start_time": round(t, 1),
+            "end_time": round(end_t, 1),
+            "hook_reason": (text_snip[:115] + "...") if len(text_snip) > 115 else (text_snip or "High audio & visual energy peak"),
+            "virality_score": round(min(9.9, max(6.2, 6.2 + score * 3.4)), 1),
+            "_raw_score": score,
+        })
+        t += stride
+
+    candidates.sort(key=lambda c: c["_raw_score"], reverse=True)
+
+    # First pass avoids overlap; subsequent passes relax gap so requested_count is always met
+    selected = []
+    for min_gap in (target_dur * 0.55, target_dur * 0.25, 4.0):
+        for cand in candidates:
+            if len(selected) >= requested_count:
+                break
+            if any(abs(cand["start_time"] - s["start_time"]) < min_gap for s in selected):
+                continue
+            clean_cand = {k: v for k, v in cand.items() if k != "_raw_score"}
+            selected.append(clean_cand)
+        if len(selected) >= requested_count:
+            break
+
+    selected.sort(key=lambda c: c["start_time"])
+
+    with get_db() as conn:
+        conn.execute("UPDATE projects SET clips_json=? WHERE id=?", (json.dumps(selected), project_id))
+
+    print(f"[rerank] Project={project_id} | Requested={requested_count} | Generated={len(selected)} (~{target_dur}s)", flush=True)
+    return {"clips": selected}
+
+
+def _fmt_yt_ts(sec: float) -> str:
+    total_s = max(0, int(round(sec)))
+    h = total_s // 3600
+    m = (total_s % 3600) // 60
+    s = total_s % 60
+    if h > 0:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def _build_gaming_signal_anchors(
+    words: list[dict],
+    audio_profile: list[tuple[float, float]],
+    motion_profile: list[tuple[float, float]],
+    total_duration: float,
+    mode: str = "viral",
+) -> str:
+    """
+    Combines audio RMS spikes (screams, laughter, explosions), visual motion spikes
+    (jumpscares, fast combat, cutscenes), and transcript context across the full
+    gaming video timeline so Qwen 2.5 generates accurate YouTube-style timestamps.
+    """
+    dur = max(10.0, float(total_duration or (words[-1]["end"] if words else 60.0)))
+    bucket_sec = 15.0 if mode == "viral" else max(25.0, dur / 18.0)
+
+    buckets: list[dict] = []
+    t = 0.0
+    while t < dur:
+        t_end = min(dur, t + bucket_sec)
+        aud = window_signal_score(audio_profile, t, t_end)
+        mot = window_signal_score(motion_profile, t, t_end)
+        snippet = " ".join(w["word"] for w in words if t <= w["start"] < t_end).strip()[:140]
+
+        # Gaming intensity score: loud reaction (audio) + sudden screen action (motion)
+        intensity = (0.55 * aud) + (0.45 * mot)
+        if re.search(
+            r"\b(what|no way|oh my|bro|wtf|scared|run|die|dead|kill|boss|crazy|insane|laugh|haha|omg|help|look|behind|jump)\b",
+            snippet.lower(),
+        ):
+            intensity += 0.22
+
+        buckets.append(
+            {
+                "t": t,
+                "ts": _fmt_yt_ts(t),
+                "aud": round(aud, 2),
+                "mot": round(mot, 2),
+                "intensity": round(intensity, 3),
+                "snippet": snippet or "[Gameplay / Reaction Moment]",
+            }
+        )
+        t += bucket_sec
+
+    if mode == "viral":
+        # Pick top non-adjacent high-intensity gaming spikes sorted chronologically
+        ranked = sorted(buckets, key=lambda b: b["intensity"], reverse=True)
+        picked: list[dict] = []
+        min_gap = max(18.0, dur / 24.0)
+        for item in ranked:
+            if len(picked) >= 14:
+                break
+            if not any(abs(item["t"] - p["t"]) < min_gap for p in picked):
+                picked.append(item)
+        picked.sort(key=lambda b: b["t"])
+        return "\n".join(
+            f"{p['ts']} (AudioPeak={p['aud']}, ActionPeak={p['mot']}) -> {p['snippet']}"
+            for p in picked
+        )
+
+    # General chronological timestamps across the entire gameplay session
+    step = max(1, len(buckets) // 16)
+    sampled = buckets[::step][:16]
+    if buckets and sampled[-1]["ts"] != buckets[-1]["ts"]:
+        sampled.append(buckets[-1])
+    return "\n".join(f"{p['ts']} -> {p['snippet']}" for p in sampled)
 
 
 @app.post("/api/projects/{project_id}/ai-write")
 def ai_write(project_id: str, req: AIWriteRequest):
     with get_db() as conn:
-        row = conn.execute("SELECT transcript_json FROM projects WHERE id=?", (project_id,)).fetchone()
+        row = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
     if not row:
         raise HTTPException(404, "Project not found")
 
     words = [w for w in json.loads(row["transcript_json"] or "[]") if not w.get("deleted")]
+    sig = json.loads(row["signals_json"]) if row["signals_json"] else {}
+    total_duration = float(sig.get("total_duration") or (words[-1]["end"] if words else 0.0))
+    audio_profile = sig.get("audio_profile", [])
+    motion_profile = sig.get("motion_profile", [])
+
     lines = []
     for i in range(0, len(words), 18):
         chunk = words[i : i + 18]
-        ts_sec = int(chunk[0]["start"])
-        mmss = f"[{ts_sec // 60:02d}:{ts_sec % 60:02d}]"
-        lines.append(f"{mmss} " + " ".join(w["word"] for w in chunk))
-    timestamped_transcript = "\n".join(lines)[:9000]
+        ts_str = _fmt_yt_ts(chunk[0]["start"])
+        lines.append(f"{ts_str} " + " ".join(w["word"] for w in chunk))
+    timestamped_transcript = "\n".join(lines)[:8000]
 
     p_type = req.prompt_type.strip().lower()
     if p_type == "youtube":
         instruction = "Write 5 click-worthy YouTube titles, a concise SEO description, and 12 tags based on this transcript."
+        context_block = f"Timestamped Transcript:\n{timestamped_transcript}"
     elif p_type == "linkedin":
         instruction = "Write an engaging, high-retention LinkedIn post with a strong hook and bullet takeaways based on this transcript."
+        context_block = f"Timestamped Transcript:\n{timestamped_transcript}"
     elif p_type == "chapters":
-        instruction = "Generate clean YouTube video chapters using exact [MM:SS] timestamps from the transcript."
+        instruction = "Generate clean YouTube video chapters using exact MM:SS timestamps from the transcript."
+        context_block = f"Timestamped Transcript:\n{timestamped_transcript}"
+    elif p_type == "gaming_viral_timestamps":
+        anchors = _build_gaming_signal_anchors(words, audio_profile, motion_profile, total_duration, mode="viral")
+        instruction = (
+            "You are a Gaming YouTube Editor. Using the high-intensity gaming audio/action spikes and transcript below, "
+            "generate a clean YouTube timestamp list of ONLY the most viral, intense, scary, horror, jumpscare, funny, rage, "
+            "clutch, or emotional moments.\n"
+            "Rules:\n"
+            "- Format every line strictly as: MM:SS - Short, exciting gaming caption (max 8 words)\n"
+            "- Only include genuine high-energy or hilarious moments from the provided timestamps.\n"
+            "- Do not add intro/outro paragraphs—output ONLY the timestamp lines."
+        )
+        context_block = f"Detected High-Intensity Gaming Peaks:\n{anchors}\n\nTranscript Context:\n{timestamped_transcript[:4500]}"
+    elif p_type == "gaming_general_timestamps":
+        anchors = _build_gaming_signal_anchors(words, audio_profile, motion_profile, total_duration, mode="general")
+        instruction = (
+            "You are a Gaming YouTube Editor. Generate a complete, chronological YouTube description timestamp list "
+            "covering the gameplay progression from start to finish.\n"
+            "Rules:\n"
+            "- Format every line strictly as: MM:SS - Clear, engaging gameplay caption (max 8 words)\n"
+            "- Start at 00:00 and cover the full video timeline evenly.\n"
+            "- Do not add intro/outro paragraphs—output ONLY the timestamp lines."
+        )
+        context_block = f"Chronological Gameplay Timeline:\n{anchors}\n\nTranscript Context:\n{timestamped_transcript[:4500]}"
     else:
         instruction = (
             f"Answer this user request based strictly on the timestamped transcript below, "
-            f"citing exact [MM:SS] timestamps wherever relevant: {req.prompt_type}"
+            f"citing exact MM:SS timestamps wherever relevant: {req.prompt_type}"
         )
+        context_block = f"Timestamped Transcript:\n{timestamped_transcript}"
 
     try:
         resp = ollama.chat(
@@ -1479,13 +1377,22 @@ def ai_write(project_id: str, req: AIWriteRequest):
             messages=[
                 {
                     "role": "user",
-                    "content": f"{instruction}\n\nTimestamped Transcript:\n{timestamped_transcript}",
+                    "content": f"{instruction}\n\n{context_block}",
                 }
             ],
         )
         return {"content": resp["message"]["content"]}
     except Exception as e:
         raise HTTPException(502, f"Ollama local AI unavailable: {e}")
+
+
+
+
+
+
+
+
+
 
 
 

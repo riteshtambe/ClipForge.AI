@@ -1,4 +1,4 @@
-﻿import json
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -1034,18 +1034,64 @@ def build_pod_split_filter(
 # MAIN RENDER ENTRYPOINT
 # ==============================================================================
 
+class RenderCancelledError(Exception):
+    """Raised when the user clicks Stop / Stop All during rendering."""
+
+
+def _cap_nested_if_expr(expr: str, max_segments: int = 16) -> str:
+    """
+    FFmpeg's av_expr_parse fails with EINVAL (-22 / 4294967274) when a crop expression
+    has >30 nested if(lt(t,...)) branches. Downsamples dense keyframe ramps to <= max_segments.
+    """
+    if not isinstance(expr, str) or expr.count("if(lt(t,") <= max_segments:
+        return expr
+    # Extract (time_threshold, start_val, delta_val) tuples from standard piecewise ramp
+    segments = re.findall(
+        r"if\(lt\(t,([0-9.]+)\),\(?(-?[0-9.]+)(?:\+(-?[0-9.]+)\*\(\(t-[0-9.]+\)/[0-9.]+\))?\)?",
+        expr,
+    )
+    tail_match = re.search(r",(-?[0-9.]+)\)+$", expr)
+    if len(segments) <= max_segments or not tail_match:
+        return expr
+
+    final_val = float(tail_match.group(1))
+    step = max(1, (len(segments) + max_segments - 1) // max_segments)
+    sampled = []
+    for i in range(0, len(segments), step):
+        t_end = float(segments[i][0])
+        v0 = float(segments[i][1])
+        next_idx = min(len(segments) - 1, i + step)
+        t_next = float(segments[next_idx][0]) if i + step < len(segments) else t_end
+        v1 = float(segments[next_idx][1]) if i + step < len(segments) else final_val
+        sampled.append((t_next, v0, v1 - v0, t_end if i == 0 else float(segments[i - 1][0])))
+
+    out = f"{int(round(final_val))}"
+    for t_hi, v0, dv, t_lo in reversed(sampled):
+        dt = max(0.1, round(t_hi - t_lo, 2))
+        iv0 = int(round(v0))
+        idv = int(round(dv))
+        if idv == 0:
+            out = f"if(lt(t,{t_hi:.2f}),{iv0},{out})"
+        else:
+            out = f"if(lt(t,{t_hi:.2f}),({iv0}+{idv}*((t-{t_lo:.2f})/{dt:.2f})),{out})"
+    return out
+
 def _run_ffmpeg_with_progress(
     cmd: list[str],
     total_duration: float,
     progress_cb=None,
     pct_start: float = 30.0,
     pct_end: float = 88.0,
+    cancel_check=None,
+    proc_register=None,
 ) -> None:
     """
-    Executes FFmpeg with `-progress pipe:1 -nostats` and streams exact `out_time_us`
-    encoding progress into `progress_cb(pct, stage)` in real time.
+    Executes FFmpeg with `-progress pipe:1 -nostats`, streams exact `out_time_us`
+    encoding progress, and terminates FFmpeg immediately if `cancel_check()` triggers.
     """
-    # Insert `-progress pipe:1 -nostats` right before output path
+    if cancel_check is not None and cancel_check():
+        raise RenderCancelledError("Render stopped by user.")
+
     exec_cmd = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
     proc = subprocess.Popen(
         exec_cmd,
@@ -1056,78 +1102,57 @@ def _run_ffmpeg_with_progress(
         errors="replace",
         bufsize=1,
     )
+    if proc_register is not None:
+        proc_register(proc)
 
     last_reported = int(pct_start)
     safe_dur_us = max(1_000_000.0, float(total_duration) * 1_000_000.0)
 
-    if proc.stdout is not None:
-        for raw_line in proc.stdout:
-            line = raw_line.strip()
-            if line.startswith("out_time_us="):
-                val_str = line.split("=", 1)[1].strip()
-                if val_str.isdigit():
-                    ratio = max(0.0, min(1.0, int(val_str) / safe_dur_us))
-                    mapped_pct = int(round(pct_start + ratio * (pct_end - pct_start)))
-                    if mapped_pct > last_reported:
-                        last_reported = mapped_pct
-                        if progress_cb is not None:
-                            progress_cb(mapped_pct, f"Encoding video ({int(round(ratio * 100))}%)...")
-            elif line == "progress=end":
-                if progress_cb is not None:
-                    progress_cb(int(pct_end), "Finalizing MP4 container...")
+    try:
+        if proc.stdout is not None:
+            for raw_line in proc.stdout:
+                if cancel_check is not None and cancel_check():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        proc.kill()
+                    raise RenderCancelledError("Render stopped by user.")
 
-    stderr_out = proc.stderr.read() if proc.stderr is not None else ""
-    ret = proc.wait()
-    if ret != 0:
-        raise subprocess.CalledProcessError(ret, exec_cmd, output="", stderr=stderr_out)
+                line = raw_line.strip()
+                if line.startswith("out_time_us="):
+                    val_str = line.split("=", 1)[1].strip()
+                    if val_str.isdigit():
+                        ratio = max(0.0, min(1.0, int(val_str) / safe_dur_us))
+                        mapped_pct = int(round(pct_start + ratio * (pct_end - pct_start)))
+                        if mapped_pct > last_reported:
+                            last_reported = mapped_pct
+                            if progress_cb is not None:
+                                progress_cb(mapped_pct, f"Encoding video ({int(round(ratio * 100))}%)...")
+                elif line == "progress=end":
+                    if progress_cb is not None:
+                        progress_cb(int(pct_end), "Finalizing MP4 container...")
 
+        if cancel_check is not None and cancel_check():
+            proc.terminate()
+            raise RenderCancelledError("Render stopped by user.")
 
-def _run_ffmpeg_with_progress(
-    cmd: list[str],
-    total_duration: float,
-    progress_cb=None,
-    pct_start: float = 30.0,
-    pct_end: float = 88.0,
-) -> None:
-    """
-    Executes FFmpeg with `-progress pipe:1 -nostats` and streams exact `out_time_us`
-    encoding progress into `progress_cb(pct, stage)` in real time.
-    """
-    # Insert `-progress pipe:1 -nostats` right before output path
-    exec_cmd = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
-    proc = subprocess.Popen(
-        exec_cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-    )
-
-    last_reported = int(pct_start)
-    safe_dur_us = max(1_000_000.0, float(total_duration) * 1_000_000.0)
-
-    if proc.stdout is not None:
-        for raw_line in proc.stdout:
-            line = raw_line.strip()
-            if line.startswith("out_time_us="):
-                val_str = line.split("=", 1)[1].strip()
-                if val_str.isdigit():
-                    ratio = max(0.0, min(1.0, int(val_str) / safe_dur_us))
-                    mapped_pct = int(round(pct_start + ratio * (pct_end - pct_start)))
-                    if mapped_pct > last_reported:
-                        last_reported = mapped_pct
-                        if progress_cb is not None:
-                            progress_cb(mapped_pct, f"Encoding video ({int(round(ratio * 100))}%)...")
-            elif line == "progress=end":
-                if progress_cb is not None:
-                    progress_cb(int(pct_end), "Finalizing MP4 container...")
-
-    stderr_out = proc.stderr.read() if proc.stderr is not None else ""
-    ret = proc.wait()
-    if ret != 0:
-        raise subprocess.CalledProcessError(ret, exec_cmd, output="", stderr=stderr_out)
+        stderr_out = proc.stderr.read() if proc.stderr is not None else ""
+        ret = proc.wait()
+        if cancel_check is not None and cancel_check():
+            raise RenderCancelledError("Render stopped by user.")
+        if ret != 0:
+            err_tail = (stderr_out or "").strip()[-600:]
+            print(f"[ffmpeg-error] exit={ret} | {err_tail}", flush=True)
+            raise RuntimeError(f"FFmpeg failed (exit {ret}): {err_tail}")
+    finally:
+        if proc_register is not None:
+            proc_register(None)
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
 
 def render_tracked_vertical_clip(
@@ -1146,7 +1171,11 @@ def render_tracked_vertical_clip(
     progress_cb=None,
     pct_start: float = 30.0,
     pct_end: float = 88.0,
+    cancel_check=None,
+    proc_register=None,
 ):
+    if cancel_check is not None and cancel_check():
+        raise RenderCancelledError("Render stopped by user.")
     duration = max(1.0, end - start)
     out_w, out_h = ASPECT_DIMENSIONS.get(aspect_ratio, (1080, 1920))
     video_exists = has_video_stream(video_path)
@@ -1266,7 +1295,35 @@ def render_tracked_vertical_clip(
     if progress_cb is not None:
         progress_cb(int(pct_start), "Starting FFmpeg GPU/CPU encoder...")
 
+    for _cmd_list in (nvenc_cmd, cpu_cmd):
+        for _i, _tok in enumerate(_cmd_list):
+            if isinstance(_tok, str) and "crop=" in _tok and _tok.count("if(lt(t,") > 16:
+                _cmd_list[_i] = re.sub(
+                    r"(crop=\d+:\d+:)'([^']+)'",
+                    lambda m: f"{m.group(1)}'{_cap_nested_if_expr(m.group(2), 16)}'",
+                    _tok,
+                )
+
     try:
-        _run_ffmpeg_with_progress(nvenc_cmd, duration, progress_cb=progress_cb, pct_start=pct_start, pct_end=pct_end)
-    except subprocess.CalledProcessError:
-        _run_ffmpeg_with_progress(cpu_cmd, duration, progress_cb=progress_cb, pct_start=pct_start, pct_end=pct_end)
+        _run_ffmpeg_with_progress(
+            nvenc_cmd,
+            duration,
+            progress_cb=progress_cb,
+            pct_start=pct_start,
+            pct_end=pct_end,
+            cancel_check=cancel_check,
+            proc_register=proc_register,
+        )
+    except RenderCancelledError:
+        raise
+    except (subprocess.CalledProcessError, RuntimeError):
+        _run_ffmpeg_with_progress(
+            cpu_cmd,
+            duration,
+            progress_cb=progress_cb,
+            pct_start=pct_start,
+            pct_end=pct_end,
+            cancel_check=cancel_check,
+            proc_register=proc_register,
+        )
+

@@ -12,17 +12,20 @@ type Word = {
 };
 
 type ClipMetrics = {
-  overall_pct: number;
-  instagram_pct: number;
-  youtube_pct: number;
-  hook_3s_pct: number;
-  retention_pct: number;
-  shareability_pct: number;
-  wpm: number;
-  dead_air_pct: number;
-  recommended_use: string;
-  tip: string;
-};
+  wpm?: number;
+  virality_score?: number;
+  pacing_score?: number;
+  hook_score?: number;
+  action_intensity?: number;
+  duration_sec?: number;
+  best_platform?: string;
+  shorts_fit?: number;
+  reels_fit?: number;
+  platform_reason?: string;
+  aspect_ratio?: string;
+  framing_mode?: string;
+  [key: string]: any;
+};;
 
 type Clip = {
   title: string;
@@ -87,6 +90,32 @@ export default function StudioPage() {
   const [status, setStatus] = useState<string>("idle");
   const [detectedType, setDetectedType] = useState<string>("auto");
   const [videoUrl, setVideoUrl] = useState<string>("");
+  const [fixingPreview, setFixingPreview] = useState<boolean>(false);
+
+  async function openInExternalBrowser() {
+    window.open("http://localhost:3000", "_blank", "noopener,noreferrer");
+    try {
+      await fetch(`${API}/api/open-browser`, { method: "POST" });
+    } catch {}
+  }
+
+  async function repairPreviewVideo() {
+    if (!projectId || fixingPreview) return;
+    setFixingPreview(true);
+    try {
+      const res = await fetch(`${API}/api/projects/${projectId}/fix-preview`, { method: "POST" });
+      const data = await res.json();
+      if (res.ok && data.video_url) {
+        setVideoUrl(data.video_url);
+      } else {
+        alert(data.detail || "Could not re-encode preview video.");
+      }
+    } catch (err) {
+      console.error("Preview repair failed:", err);
+    } finally {
+      setFixingPreview(false);
+    }
+  }
   const [words, setWords] = useState<Word[]>([]);
   const [clips, setClips] = useState<Clip[]>([]);
   const [currentTime, setCurrentTime] = useState<number>(0);
@@ -123,18 +152,41 @@ export default function StudioPage() {
   const [editedCutUrl, setEditedCutUrl] = useState<string | null>(null);
 
   // Rendering & Progress
-  const [renderingIdx, setRenderingIdx] = useState<number | null>(null);
+  const [renderingIndices, setRenderingIndices] = useState<number[]>([]);
   const [renderingAll, setRenderingAll] = useState<boolean>(false);
   const [renderPct, setRenderPct] = useState<number>(0);
   const [renderStage, setRenderStage] = useState<string>("");
+  const renderAbortRefs = useRef<Record<string, AbortController>>({});
   const [zipUrl, setZipUrl] = useState<string | null>(null);
+  const [zipLabel, setZipLabel] = useState<string>("Download Clips (.ZIP)");
+  const [exportMenuOpen, setExportMenuOpen] = useState<boolean>(false);
+  const [selectMode, setSelectMode] = useState<boolean>(false);
+  const [selectedClipIndices, setSelectedClipIndices] = useState<number[]>([]);
 
   // AI Co-Pilot
   const [customAiPrompt, setCustomAiPrompt] = useState<string>("");
+  const [timestampMenuOpen, setTimestampMenuOpen] = useState<boolean>(false);
   const [aiOutput, setAiOutput] = useState<string>("");
+
+  function parseTimestampToSeconds(ts: string): number | null {
+    const clean = ts.replace(/[\[\]]/g, "").trim();
+    const parts = clean.split(":").map((n) => Number(n));
+    if (parts.some((n) => Number.isNaN(n))) return null;
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    return null;
+  }
+
+  function seekPreviewToTimestamp(sec: number) {
+    if (!videoRef.current) return;
+    videoRef.current.currentTime = Math.max(0, sec);
+    videoRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    videoRef.current.play().catch(() => {});
+  }
   const [aiLoading, setAiLoading] = useState<boolean>(false);
 
   const videoRef = useRef<HTMLVideoElement>(null);
+  const aiAbortRef = useRef<AbortController | null>(null);
   const logoInputRef = useRef<HTMLInputElement>(null);
   const outroInputRef = useRef<HTMLInputElement>(null);
   const musicInputRef = useRef<HTMLInputElement>(null);
@@ -199,7 +251,11 @@ export default function StudioPage() {
         if (data.status === "ready") {
           setVideoUrl(data.video_url);
           setWords(data.words || []);
-          setClips(data.clips || []);
+          const loadedClips = data.clips || [];
+    setClips(loadedClips);
+    if ([3, 6, 10, 15, 20].includes(loadedClips.length)) {
+      setClipCount(loadedClips.length);
+    }
           refreshProjects(true);
           clearInterval(timer);
         } else if (data.status.startsWith("error")) {
@@ -211,7 +267,7 @@ export default function StudioPage() {
   }, [projectId, status]);
 
   useEffect(() => {
-    if (!projectId || (renderingIdx === null && !renderingAll)) return;
+    if (!projectId || (renderingIndices.length === 0 && !renderingAll)) return;
     const timer = setInterval(async () => {
       try {
         const res = await fetch(`${API}/api/projects/${projectId}/render-progress`);
@@ -223,7 +279,7 @@ export default function StudioPage() {
       } catch {}
     }, 800);
     return () => clearInterval(timer);
-  }, [projectId, renderingIdx, renderingAll]);
+  }, [projectId, renderingIndices.length, renderingAll]);
 
   async function loadProject(id: string) {
     const res = await fetch(`${API}/api/projects/${id}`);
@@ -235,7 +291,11 @@ export default function StudioPage() {
     setDetectedType(data.detected_type || "auto");
     setVideoUrl(data.video_url || "");
     setWords(data.words || []);
-    setClips(data.clips || []);
+    const loadedClips = data.clips || [];
+    setClips(loadedClips);
+    if ([3, 6, 10, 15, 20].includes(loadedClips.length)) {
+      setClipCount(loadedClips.length);
+    }
     setEditedCutUrl(null);
     setZipUrl(null);
   }
@@ -309,24 +369,33 @@ export default function StudioPage() {
   }
 
   async function rerankClips(overrideCount?: number, overrideDur?: number, nextSeed?: number) {
-    if (!projectId || status !== "ready") return;
+    if (!projectId) return;
+    const countToUse = overrideCount ?? clipCount;
+    const durToUse = overrideDur ?? targetDuration;
+    const seedToUse = nextSeed !== undefined ? nextSeed : shuffleSeed;
+
     setReranking(true);
     setZipUrl(null);
+    setSelectedClipIndices([]);
     try {
       const res = await fetch(`${API}/api/projects/${projectId}/rerank`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          clip_count: overrideCount ?? clipCount,
-          target_duration: overrideDur ?? targetDuration,
+          clip_count: countToUse,
+          target_duration: durToUse,
           topic_query: topicQuery,
-          shuffle_seed: nextSeed !== undefined ? nextSeed : shuffleSeed,
+          shuffle_seed: seedToUse,
         }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        setClips(data.clips || []);
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.detail || "Failed to generate requested number of clips.");
+        return;
       }
+      setClips(data.clips || []);
+    } catch (err) {
+      console.error("Rerank failed:", err);
     } finally {
       setReranking(false);
     }
@@ -410,15 +479,53 @@ export default function StudioPage() {
   const activeSplitLayout =
     framingMode === "game_split" ? gameSplitLayout : framingMode === "pod_split" ? podSplitLayout : "gamer";
 
+  function toggleClipSelection(idx: number) {
+    setSelectedClipIndices((prev) =>
+      prev.includes(idx) ? prev.filter((i) => i !== idx) : [...prev, idx].sort((a, b) => a - b)
+    );
+  }
+
+  function stopAIContent() {
+    if (aiAbortRef.current) {
+      aiAbortRef.current.abort();
+      aiAbortRef.current = null;
+    }
+    setAiLoading(false);
+  }
+
+  async function stopRenderExports() {
+    Object.values(renderAbortRefs.current).forEach((ctrl) => {
+      try {
+        ctrl.abort();
+      } catch {}
+    });
+    renderAbortRefs.current = {};
+    setRenderingIndices([]);
+    setRenderingAll(false);
+    setRenderPct(0);
+    setRenderStage("Stopped");
+
+    if (projectId) {
+      try {
+        await fetch(`${API}/api/projects/${projectId}/cancel-render`, { method: "POST" });
+      } catch {}
+    }
+  }
+
   async function renderVerticalClip(clip: Clip, idx: number, ratio: string = "9:16") {
     if (!projectId) return;
-    setRenderingIdx(idx);
+    const reqKey = `clip_${idx}`;
+    const controller = new AbortController();
+    renderAbortRefs.current[reqKey] = controller;
+
+    setRenderingIndices((prev) => (prev.includes(idx) ? prev : [...prev, idx]));
     setRenderPct(5);
-    setRenderStage("Starting export...");
+    setRenderStage(`Starting Clip #${idx + 1}...`);
     try {
       const res = await fetch(`${API}/api/projects/${projectId}/render-clip`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           start_time: clip.start_time,
           end_time: clip.end_time,
@@ -440,6 +547,7 @@ export default function StudioPage() {
         }),
       });
       const data = await res.json();
+      if (data?.cancelled) return;
       if (!res.ok) {
         alert(data.detail || "Clip render failed on backend.");
         return;
@@ -457,24 +565,53 @@ export default function StudioPage() {
             : c
         )
       );
+    } catch (err: any) {
+      if (err?.name !== "AbortError") {
+        console.error("Clip render error:", err);
+      }
     } finally {
-      setRenderingIdx(null);
-      setRenderPct(0);
+      delete renderAbortRefs.current[reqKey];
+      setRenderingIndices((prev) => prev.filter((i) => i !== idx));
+      if (Object.keys(renderAbortRefs.current).length === 0) {
+        setRenderPct(0);
+      }
     }
   }
 
-  async function renderAllBatch() {
+  async function runZipExport(exportType: "all" | "selected") {
     if (!projectId || clips.length === 0) return;
+    const targetList =
+      exportType === "selected"
+        ? clips
+            .map((c, idx) => ({ ...c, _orig_idx: idx }))
+            .filter((_, idx) => selectedClipIndices.includes(idx))
+        : clips.map((c, idx) => ({ ...c, _orig_idx: idx }));
+
+    if (targetList.length === 0) {
+      alert("Select at least one clip checkbox first.");
+      return;
+    }
+
+    const controller = new AbortController();
+    renderAbortRefs.current["batch_zip"] = controller;
+
+    setExportMenuOpen(false);
     setRenderingAll(true);
-    setRenderPct(5);
-    setRenderStage("Starting batch render...");
+    setRenderPct(3);
+    setRenderStage(
+      exportType === "selected"
+        ? `Preparing ${targetList.length} selected clip(s) for ZIP...`
+        : `Preparing all ${targetList.length} clip(s) for ZIP...`
+    );
     setZipUrl(null);
     try {
       const res = await fetch(`${API}/api/projects/${projectId}/render-all`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
-          clips,
+          clips: targetList,
+          export_type: exportType,
           aspect_ratio: "9:16",
           framing_mode: framingMode,
           split_layout: activeSplitLayout,
@@ -491,7 +628,17 @@ export default function StudioPage() {
         }),
       });
       const data = await res.json();
+      if (data?.cancelled) return;
+      if (!res.ok) {
+        alert(data.detail || "ZIP export failed.");
+        return;
+      }
       setZipUrl(data.zip_url);
+      setZipLabel(
+        exportType === "selected"
+          ? `Download Export Selected ZIP (${targetList.length} clips) • storage/ZIP/Export Selected`
+          : `Download Export All ZIP (${targetList.length} clips) • storage/ZIP/Export All`
+      );
       if (data.rendered) {
         setClips((prev) =>
           prev.map((c, i) => {
@@ -502,25 +649,44 @@ export default function StudioPage() {
           })
         );
       }
+    } catch (err: any) {
+      if (err?.name !== "AbortError") {
+        console.error("Batch ZIP error:", err);
+      }
     } finally {
+      delete renderAbortRefs.current["batch_zip"];
       setRenderingAll(false);
-      setRenderPct(0);
+      if (Object.keys(renderAbortRefs.current).length === 0) {
+        setRenderPct(0);
+      }
     }
   }
-
   async function generateAIContent(promptType: string) {
     if (!projectId || !promptType.trim()) return;
+    if (aiAbortRef.current) {
+      aiAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
     setAiLoading(true);
     try {
       const res = await fetch(`${API}/api/projects/${projectId}/ai-write`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ prompt_type: promptType }),
+        signal: controller.signal,
       });
       const data = await res.json();
       setAiOutput(data.content || "");
+    } catch (err: any) {
+      if (err?.name !== "AbortError") {
+        console.error("AI generation failed:", err);
+      }
     } finally {
-      setAiLoading(false);
+      if (aiAbortRef.current === controller) {
+        aiAbortRef.current = null;
+        setAiLoading(false);
+      }
     }
   }
 
@@ -612,12 +778,15 @@ export default function StudioPage() {
 
           <select
             value={clipCount}
+            disabled={reranking}
             onChange={(e) => {
               const n = Number(e.target.value);
               setClipCount(n);
-              rerankClips(n, targetDuration);
+              if (projectId && status === "ready") {
+                rerankClips(n, targetDuration);
+              }
             }}
-            className="bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-2 text-xs text-zinc-200"
+            className="bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-2 text-xs text-zinc-200 disabled:opacity-50"
           >
             {[3, 6, 10, 15, 20].map((n) => (
               <option key={n} value={n}>
@@ -661,13 +830,52 @@ export default function StudioPage() {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           {/* LEFT (7 cols): Video Player + Framing/Split Controls + Text-Based Editor */}
           <div className="lg:col-span-7 space-y-4">
-            <video
-              ref={videoRef}
-              src={videoUrl}
-              controls
-              onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-              className="w-full rounded-xl bg-black aspect-video border border-zinc-800"
-            />
+            {videoUrl ? (
+              <div className="space-y-1.5">
+                <video
+                  ref={videoRef}
+                  src={videoUrl || undefined}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  onLoadedMetadata={(e) => {
+                    if (e.currentTarget.videoWidth === 0) {
+                      repairPreviewVideo();
+                    }
+                  }}
+                  onError={() => repairPreviewVideo()}
+                  className="w-full rounded-xl bg-black border border-zinc-800 aspect-video"
+                />
+                <div className="flex items-center justify-between text-[11px] text-zinc-500 px-1">
+                  <span>
+                    {fixingPreview
+                      ? "Converting video stream to H.264 (yuv420p) for VS Code preview..."
+                      : "Black video in VS Code preview?"}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={fixingPreview}
+                    onClick={repairPreviewVideo}
+                    className="text-indigo-400 hover:underline disabled:opacity-50 font-medium"
+                  >
+                    {fixingPreview ? "Converting..." : "Fix Black Video"}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="w-full aspect-video rounded-xl bg-zinc-950 border border-zinc-800 flex flex-col items-center justify-center text-center p-6 space-y-2">
+                <p className="text-sm font-medium text-zinc-300">No playable source video URL found for this project</p>
+                <p className="text-xs text-zinc-500">Check that the media file exists inside backend/storage or repair its codec below.</p>
+                <button
+                  type="button"
+                  disabled={fixingPreview}
+                  onClick={repairPreviewVideo}
+                  className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 rounded text-xs font-medium text-white"
+                >
+                  {fixingPreview ? "Converting to H.264/AAC..." : "Repair Video Preview"}
+                </button>
+              </div>
+            )}
 
             {/* Framing Mode (Separate Game Split View & Pod Split View) + Caption/Brand Bar */}
             <div className="p-3 bg-zinc-900 border border-zinc-800 rounded-xl space-y-2.5">
@@ -985,21 +1193,74 @@ export default function StudioPage() {
                   >
                     {reranking ? "Finding..." : "Find More"}
                   </button>
-                  <button
-                    onClick={renderAllBatch}
-                    disabled={renderingAll || clips.length === 0}
-                    className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 rounded text-xs font-semibold"
-                  >
-                    {renderingAll ? `${renderPct}%` : "Export All"}
-                  </button>
+                  <div className="relative">
+                    {renderingAll ? (
+                      <button
+                        type="button"
+                        onClick={stopRenderExports}
+                        title="Stop batch ZIP export immediately"
+                        className="px-2.5 py-1 bg-red-600 hover:bg-red-500 text-white rounded text-xs font-semibold flex items-center gap-1"
+                      >
+                        Stop All ({renderPct}%)
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setExportMenuOpen((o) => !o)}
+                        disabled={clips.length === 0}
+                        className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 rounded text-xs font-semibold flex items-center gap-1"
+                      >
+                        Export ▾
+                      </button>
+                    )}
+                    {exportMenuOpen && !renderingAll && (
+                      <div className="absolute right-0 mt-1 w-44 bg-zinc-900 border border-zinc-700 rounded-lg shadow-xl z-30 py-1 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectMode(false);
+                            runZipExport("all");
+                          }}
+                          className="w-full text-left px-3 py-1.5 hover:bg-zinc-800 text-zinc-100 font-medium"
+                        >
+                          Export All (ZIP)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExportMenuOpen(false);
+                            setSelectMode((prev) => {
+                              const next = !prev;
+                              if (next && selectedClipIndices.length === 0) {
+                                setSelectedClipIndices(clips.map((_, i) => i));
+                              }
+                              return next;
+                            });
+                          }}
+                          className="w-full text-left px-3 py-1.5 hover:bg-zinc-800 text-emerald-300 font-medium border-t border-zinc-800"
+                        >
+                          {selectMode ? "Done Selecting" : "Export Selected..."}
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
 
-              {(renderingIdx !== null || renderingAll) && (
-                <div className="bg-zinc-950 border border-indigo-500/40 rounded-lg p-2 text-xs text-indigo-300 space-y-1">
-                  <div className="flex justify-between">
-                    <span>{renderStage}</span>
-                    <span>{renderPct}%</span>
+              {(renderingIndices.length > 0 || renderingAll) && (
+                <div className="bg-zinc-950 border border-indigo-500/40 rounded-lg p-2 text-xs text-indigo-300 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate">{renderStage}</span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-mono font-semibold">{renderPct}%</span>
+                      <button
+                        type="button"
+                        onClick={stopRenderExports}
+                        className="px-2 py-0.5 bg-red-600 hover:bg-red-500 text-white rounded text-[11px] font-semibold transition"
+                      >
+                        {renderingAll || renderingIndices.length > 1 ? "Stop All" : "Stop"}
+                      </button>
+                    </div>
                   </div>
                   <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
                     <div className="h-full bg-indigo-500 transition-all" style={{ width: `${Math.max(8, renderPct)}%` }} />
@@ -1021,9 +1282,48 @@ export default function StudioPage() {
                 </button>
               </div>
 
+              {selectMode && (
+                <div className="flex items-center justify-between gap-2 bg-zinc-950 border border-emerald-500/40 rounded-lg px-2.5 py-1.5 text-xs">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedClipIndices(clips.map((_, i) => i))}
+                      className="text-zinc-300 hover:text-white underline"
+                    >
+                      All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedClipIndices([])}
+                      className="text-zinc-400 hover:text-white underline"
+                    >
+                      None
+                    </button>
+                    <span className="text-zinc-400">({selectedClipIndices.length} checked)</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={renderingAll || selectedClipIndices.length === 0}
+                      onClick={() => runZipExport("selected")}
+                      className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white px-2.5 py-1 rounded font-semibold"
+                    >
+                      Export Selected ({selectedClipIndices.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectMode(false)}
+                      className="text-zinc-500 hover:text-zinc-300 px-1"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {zipUrl && (
-                <a href={zipUrl} className="block text-center py-1.5 bg-emerald-600/20 border border-emerald-500/40 text-emerald-300 rounded text-xs font-medium">
-                  Download All Clips + Covers (.ZIP)
+                <a href={zipUrl} className="block text-center py-1.5 px-2 bg-emerald-600/20 border border-emerald-500/40 text-emerald-300 rounded text-[11px] font-medium">
+                  {zipLabel}
                 </a>
               )}
 
@@ -1035,9 +1335,18 @@ export default function StudioPage() {
                         #{idx + 1} {clip.title}
                       </h3>
                       <div className="flex items-center gap-1.5 shrink-0">
+                        {selectMode && (
+                          <input
+                            type="checkbox"
+                            checked={selectedClipIndices.includes(idx)}
+                            onChange={() => toggleClipSelection(idx)}
+                            title="Select clip for ZIP export"
+                            className="h-3.5 w-3.5 accent-emerald-500 cursor-pointer"
+                          />
+                        )}
                         {clip.virality_score && (
                           <span className="text-[11px] bg-indigo-500/20 text-indigo-300 px-1.5 py-0.5 rounded font-semibold">
-                            {clip.virality_score}/10
+                            Clip {idx + 1} / {clips.length}
                           </span>
                         )}
                         <button onClick={() => deleteClip(idx)} className="text-zinc-500 hover:text-red-400 text-xs">
@@ -1074,13 +1383,23 @@ export default function StudioPage() {
                     <p className="text-xs text-zinc-400">{clip.hook_reason}</p>
 
                     <div className="flex gap-1.5">
-                      <button
-                        disabled={renderingIdx === idx}
-                        onClick={() => renderVerticalClip(clip, idx, "9:16")}
-                        className="flex-1 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 rounded text-xs font-medium"
-                      >
-                        {renderingIdx === idx ? `Rendering ${renderPct}%...` : "Export 9:16 Captioned Clip"}
-                      </button>
+                      {renderingIndices.includes(idx) ? (
+                        <button
+                          type="button"
+                          onClick={stopRenderExports}
+                          className="flex-1 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded text-xs font-semibold transition"
+                        >
+                          {renderingIndices.length > 1 ? `Stop All (${renderPct}%)` : `Stop (${renderPct}%)`}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => renderVerticalClip(clip, idx, "9:16")}
+                          className="flex-1 py-1.5 bg-indigo-600 hover:bg-indigo-500 rounded text-xs font-medium"
+                        >
+                          Export 9:16 Captioned Clip
+                        </button>
+                      )}
                       <button onClick={() => renderVerticalClip(clip, idx, "1:1")} className="px-2 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded text-xs">
                         1:1
                       </button>
@@ -1109,19 +1428,48 @@ export default function StudioPage() {
                     )}
 
                     {clip.metrics && (
-                      <div className="bg-zinc-900 border border-zinc-800 rounded p-2 text-[11px] space-y-1">
-                        <div className="flex justify-between font-semibold">
-                          <span>Score: {clip.metrics.overall_pct}%</span>
-                          <span className="text-emerald-300">{clip.metrics.recommended_use}</span>
+                        <div className="bg-zinc-950/90 border border-zinc-800 rounded-lg p-2.5 space-y-2 text-[11px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-zinc-200">
+                              🎮 Gaming Performance Matrix
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-semibold">
+                              Best: {clip.metrics.best_platform || "YouTube Shorts"}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-4 gap-1.5 text-center">
+                            <div className="bg-zinc-900 rounded p-1.5">
+                              <div className="text-[10px] text-zinc-400">Virality</div>
+                              <div className="font-bold text-indigo-300">
+                                {clip.metrics.virality_score ?? clip.virality_score}/10
+                              </div>
+                            </div>
+                            <div className="bg-zinc-900 rounded p-1.5">
+                              <div className="text-[10px] text-zinc-400">YT Shorts</div>
+                              <div className="font-bold text-red-300">
+                                {clip.metrics.shorts_fit ?? clip.metrics.hook_score ?? 85}%
+                              </div>
+                            </div>
+                            <div className="bg-zinc-900 rounded p-1.5">
+                              <div className="text-[10px] text-zinc-400">IG Reels</div>
+                              <div className="font-bold text-pink-300">
+                                {clip.metrics.reels_fit ?? clip.metrics.pacing_score ?? 82}%
+                              </div>
+                            </div>
+                            <div className="bg-zinc-900 rounded p-1.5">
+                              <div className="text-[10px] text-zinc-400">Intensity</div>
+                              <div className="font-bold text-amber-300">
+                                {clip.metrics.action_intensity ?? clip.metrics.wpm ?? 80}%
+                              </div>
+                            </div>
+                          </div>
+                          {clip.metrics.platform_reason && (
+                            <p className="text-[10px] text-zinc-400 leading-snug">
+                              {clip.metrics.platform_reason}
+                            </p>
+                          )}
                         </div>
-                        <div className="flex justify-between text-zinc-400">
-                          <span>IG Reels: {clip.metrics.instagram_pct}%</span>
-                          <span>YT Shorts: {clip.metrics.youtube_pct}%</span>
-                          <span>{clip.metrics.wpm} WPM</span>
-                        </div>
-                        <p className="text-amber-300/90">Tip: {clip.metrics.tip}</p>
-                      </div>
-                    )}
+                      )}
                   </div>
                 ))}
               </div>
@@ -1131,7 +1479,7 @@ export default function StudioPage() {
               <h2 className="font-semibold text-sm uppercase tracking-wider text-zinc-400">
                 AI Content Repurposer
               </h2>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button onClick={() => generateAIContent("youtube")} className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded text-xs">
                   YouTube SEO
                 </button>
@@ -1141,6 +1489,45 @@ export default function StudioPage() {
                 <button onClick={() => generateAIContent("chapters")} className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 rounded text-xs">
                   Chapters
                 </button>
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setTimestampMenuOpen((o) => !o)}
+                    className="px-3 py-1.5 bg-pink-600/20 hover:bg-pink-600/30 border border-pink-500/40 text-pink-200 rounded text-xs font-medium flex items-center gap-1"
+                  >
+                    Timestamps ▾
+                  </button>
+                  {timestampMenuOpen && (
+                    <div className="absolute right-0 mt-1 w-56 bg-zinc-900 border border-zinc-700 rounded-lg shadow-xl z-30 py-1 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTimestampMenuOpen(false);
+                          generateAIContent("gaming_viral_timestamps");
+                        }}
+                        className="w-full text-left px-3 py-2 hover:bg-zinc-800 text-pink-300 font-medium"
+                      >
+                        🔥 Viral Gaming Timestamps
+                        <span className="block text-[10px] text-zinc-400 font-normal">
+                          Scary, intense, jumpscares, funny &amp; clutch
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTimestampMenuOpen(false);
+                          generateAIContent("gaming_general_timestamps");
+                        }}
+                        className="w-full text-left px-3 py-2 hover:bg-zinc-800 text-zinc-200 font-medium border-t border-zinc-800"
+                      >
+                        🎮 General Gaming Timestamps
+                        <span className="block text-[10px] text-zinc-400 font-normal">
+                          Full gameplay timeline progression
+                        </span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
               <div className="flex gap-2">
                 <input
@@ -1159,11 +1546,62 @@ export default function StudioPage() {
                   Ask
                 </button>
               </div>
-              {aiLoading && <p className="text-xs text-zinc-400 animate-pulse">Generating with Ollama...</p>}
+              {aiLoading && (
+                <div className="flex items-center justify-between bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2">
+                  <span className="text-xs text-zinc-400 animate-pulse">Generating with Ollama...</span>
+                  <button
+                    type="button"
+                    onClick={stopAIContent}
+                    className="px-3 py-1 bg-red-600 hover:bg-red-500 text-white rounded text-xs font-semibold transition"
+                  >
+                    Stop
+                  </button>
+                </div>
+              )}
               {aiOutput && (
-                <pre className="text-xs whitespace-pre-wrap bg-zinc-950 p-3 rounded-lg border border-zinc-800 max-h-60 overflow-y-auto">
-                  {aiOutput}
-                </pre>
+                <div className="bg-zinc-950 p-3 rounded-lg border border-zinc-800 space-y-2">
+                  <div className="flex items-center justify-between text-[11px] text-zinc-500 border-b border-zinc-800/80 pb-1.5">
+                    <span>Click any timestamp to jump Source Preview</span>
+                    <button
+                      type="button"
+                      onClick={() => navigator.clipboard?.writeText(aiOutput)}
+                      className="text-indigo-400 hover:underline font-medium"
+                    >
+                      Copy All
+                    </button>
+                  </div>
+                  <div className="text-xs whitespace-pre-wrap max-h-60 overflow-y-auto space-y-1 leading-relaxed">
+                    {aiOutput.split("\n").map((line, lineIdx) => {
+                      const match = line.match(/(\[?\b\d{1,2}:\d{2}(?::\d{2})?\b\]?)/);
+                      if (!match) {
+                        return <div key={lineIdx}>{line}</div>;
+                      }
+                      const rawTs = match[1];
+                      const sec = parseTimestampToSeconds(rawTs);
+                      const idxPos = line.indexOf(rawTs);
+                      const before = line.slice(0, idxPos);
+                      const after = line.slice(idxPos + rawTs.length);
+                      return (
+                        <div key={lineIdx} className="flex items-start gap-1.5">
+                          {before && <span>{before}</span>}
+                          {sec !== null ? (
+                            <button
+                              type="button"
+                              onClick={() => seekPreviewToTimestamp(sec)}
+                              title={`Jump preview video to ${rawTs}`}
+                              className="px-1.5 py-0.5 rounded bg-indigo-500/20 hover:bg-indigo-500/40 text-indigo-300 font-mono font-semibold shrink-0 transition"
+                            >
+                              {rawTs.replace(/[\[\]]/g, "")}
+                            </button>
+                          ) : (
+                            <span className="font-mono text-indigo-300">{rawTs}</span>
+                          )}
+                          <span className="text-zinc-200">{after}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
               )}
             </section>
           </div>
@@ -1172,6 +1610,18 @@ export default function StudioPage() {
     </main>
   );
 }
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
