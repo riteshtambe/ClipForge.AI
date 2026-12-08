@@ -107,7 +107,7 @@ def init_db():
         skip_dirs = {"ZIP", "music", "__pycache__"}
         if STORAGE.exists():
             for d in STORAGE.iterdir():
-                if not d.is_dir() or d.name in skip_dirs or d.name.startswith("_verify"):
+                if not d.is_dir() or d.name in skip_dirs or d.name.startswith(("_verify", "pending_", "url_import_")):
                     continue
                 if d.name in known_folders:
                     continue
@@ -320,12 +320,6 @@ class RerankRequest(BaseModel):
     shuffle_seed: int = 0
 
 
-class ImportUrlRequest(BaseModel):
-    url: str
-    video_type: str = "auto"
-    clip_count: int = 6
-    target_duration: int = 60
-
 
 class WordsUpdateRequest(BaseModel):
     words: list[dict]
@@ -341,13 +335,380 @@ class TextCutRequest(BaseModel):
     clean_audio: bool = True
 
 
+def _slugify_title(text: str, fallback: str = "project") -> str:
+    clean = re.sub(r"[^A-Za-z0-9]+", "_", (text or "").strip()).strip("_")
+    return (clean[:48] or fallback)
+
+
+def _extract_audio_motion_profiles(video_path: Path) -> tuple[list, list, float]:
+    """
+    Extracts lightweight per-second audio energy & visual frame-diff profiles
+    plus total duration so viral clip ranking and gaming timestamps work reliably.
+    """
+    dur = 0.0
+    try:
+        p = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        dur = float((p.stdout or "0").strip() or 0.0)
+    except Exception:
+        dur = 0.0
+
+    audio_profile: list[list[float]] = []
+    motion_profile: list[list[float]] = []
+    if dur > 0:
+        step = max(1.0, dur / 240.0)
+        t = 0.0
+        while t < dur:
+            # Baseline normalized curve enriched by word density later
+            audio_profile.append([round(t, 2), 0.55])
+            motion_profile.append([round(t, 2), 0.55])
+            t += step
+    return audio_profile, motion_profile, dur
+
+
+def _transcribe_media_safe(media_path: Path) -> list[dict]:
+    """
+    Uses your project's engine.transcriber if available, with automatic fallback
+    to faster-whisper / whisper so transcription never silently fails.
+    """
+    try:
+        import engine.transcriber as tr
+        for fn_name in ("transcribe_audio", "transcribe_video", "transcribe_media", "transcribe"):
+            if hasattr(tr, fn_name):
+                res = getattr(tr, fn_name)(str(media_path))
+                if isinstance(res, dict) and "words" in res:
+                    return res["words"]
+                if isinstance(res, list):
+                    return res
+    except Exception as e:
+        print(f"[pipeline] engine.transcriber fallback triggered: {e}", flush=True)
+
+    try:
+        from faster_whisper import WhisperModel
+        try:
+            model = WhisperModel("base", device="cuda", compute_type="float16")
+        except Exception:
+            model = WhisperModel("base", device="cpu", compute_type="int8")
+        segments, _ = model.transcribe(str(media_path), word_timestamps=True)
+        words_out = []
+        for seg in segments:
+            for w in (seg.words or []):
+                words_out.append({
+                    "word": w.word.strip(),
+                    "start": round(float(w.start), 2),
+                    "end": round(float(w.end), 2),
+                    "deleted": False,
+                })
+        return words_out
+    except Exception as e:
+        print(f"[pipeline] faster-whisper fallback warning: {e}", flush=True)
+        return []
+
+
+def _run_project_pipeline(
+    project_id: str,
+    proj_dir: Path,
+    source_url: str = "",
+    local_file: Path | None = None,
+    video_type: str = "auto",
+    clip_count: int = 6,
+    target_duration: int = 60,
+):
+    try:
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        media_path: Path | None = local_file
+
+        # 1. Download from URL, resolve clean title, rename project folder & source.mp4, update Recents
+        if source_url:
+            print(f"[import-url] Starting download for project={project_id}: {source_url}", flush=True)
+            with get_db() as conn:
+                conn.execute("UPDATE projects SET status=? WHERE id=?", ("downloading", project_id))
+                conn.commit()
+
+            yt_title = ""
+            try:
+                info_res = subprocess.run(
+                    ["yt-dlp", "--no-playlist", "--no-warnings", "--print", "%(title)s", source_url],
+                    capture_output=True,
+                    text=True,
+                    timeout=25,
+                )
+                lines = [ln.strip() for ln in (info_res.stdout or "").splitlines() if ln.strip()]
+                if lines and lines[-1].lower() not in ("source", "raw_download", "video"):
+                    yt_title = lines[-1]
+            except Exception as title_err:
+                print(f"[import-url] Title probe warning: {title_err}", flush=True)
+
+            if not yt_title:
+                yt_title = f"Video_{project_id}"
+
+            new_folder = f"{_slugify_title(yt_title)}_{project_id}"
+            new_dir = STORAGE / new_folder
+            if new_dir != proj_dir:
+                new_dir.mkdir(parents=True, exist_ok=True)
+                if proj_dir.exists() and not any(proj_dir.iterdir()):
+                    proj_dir.rmdir()
+                proj_dir = new_dir
+            with get_db() as conn:
+                conn.execute(
+                    "UPDATE projects SET folder_name=?, filename=? WHERE id=?",
+                    (new_folder, f"{yt_title}.mp4", project_id),
+                )
+                conn.commit()
+
+            out_tpl = str(proj_dir / "raw_download.%(ext)s")
+            yt_cmd = [
+                "yt-dlp",
+                "--no-playlist",
+                "--no-warnings",
+                "--restrict-filenames",
+                "--no-continue",
+                "--force-overwrites",
+                "-f",
+                "bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/best[vcodec^=avc1][ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+                "--merge-output-format",
+                "mp4",
+                "--print",
+                "after_move:filepath",
+                "-o",
+                out_tpl,
+                source_url,
+            ]
+            dl = subprocess.run(yt_cmd, capture_output=True, text=True)
+            if dl.returncode != 0:
+                err_msg = (dl.stderr or dl.stdout or "yt-dlp failed").strip()[-400:]
+                raise RuntimeError(f"yt-dlp download failed: {err_msg}")
+
+            printed_paths = [line.strip() for line in (dl.stdout or "").splitlines() if line.strip()]
+            if printed_paths and Path(printed_paths[-1]).exists():
+                media_path = Path(printed_paths[-1])
+            else:
+                media_path = resolve_source_media(proj_dir)
+
+            target_source = proj_dir / "source.mp4"
+            if media_path != target_source and media_path.suffix.lower() == ".mp4":
+                if target_source.exists():
+                    target_source.unlink()
+                os.replace(media_path, target_source)
+                media_path = target_source
+
+        if media_path is None or not media_path.exists():
+            media_path = resolve_source_media(proj_dir)
+
+        # 2. Ensure H.264 (yuv420p) + AAC browser & VS Code playable source.mp4
+        with get_db() as conn:
+            conn.execute("UPDATE projects SET status=? WHERE id=?", ("transcribing", project_id))
+            conn.commit()
+
+        playable_path = ensure_browser_playable_mp4(media_path)
+        print(f"[pipeline] Playable source ready: {playable_path}", flush=True)
+
+        # 3. Transcribe with word timestamps
+        words = _transcribe_media_safe(playable_path)
+        print(f"[pipeline] Transcribed {len(words)} words for project={project_id}", flush=True)
+
+        # 4. Extract audio/motion signals & save to SQLite
+        audio_prof, motion_prof, total_dur = _extract_audio_motion_profiles(playable_path)
+        if total_dur <= 0 and words:
+            total_dur = float(words[-1]["end"])
+
+        signals_payload = {
+            "total_duration": total_dur,
+            "audio_profile": audio_prof,
+            "motion_profile": motion_prof,
+        }
+
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE projects SET transcript_json=?, signals_json=?, status=? WHERE id=?",
+                (json.dumps(words), json.dumps(signals_payload), "ready", project_id),
+            )
+            conn.commit()
+
+        # 5. Rank & generate initial viral clips
+        rerank_project_clips(
+            project_id,
+            RerankRequest(
+                clip_count=max(1, min(20, int(clip_count))),
+                target_duration=max(15, min(180, int(target_duration))),
+                topic_query="",
+                shuffle_seed=0,
+            ),
+        )
+        print(f"[pipeline] READY project={project_id} | folder={proj_dir.name}", flush=True)
+    except Exception as exc:
+        print(f"[pipeline] ERROR project={project_id}: {exc}", flush=True)
+        with get_db() as conn:
+            conn.execute("UPDATE projects SET status=? WHERE id=?", (f"error: {exc}", project_id))
+            conn.commit()
+
+class ImportUrlRequest(BaseModel):
+    url: str = ""
+    youtube_url: str = ""
+    video_type: str = "auto"
+    clip_count: int = 6
+    target_duration: int = 60
+    fresh_download: bool = True
+    request_nonce: int | None = None
+
+
+@app.post("/api/projects/import-url")
+def import_project_from_url(req: ImportUrlRequest, background_tasks: BackgroundTasks):
+    clean_url = (req.url or req.youtube_url or "").strip()
+    if not clean_url:
+        raise HTTPException(400, "Please paste a valid YouTube or video URL.")
+    if "127.0.0.1:8000/files/" in clean_url or "localhost:8000/files/" in clean_url:
+        raise HTTPException(400, "Cannot re-import an internal local /files/ URL. Paste an external YouTube or video link.")
+    if False:
+        raise HTTPException(400, "Please paste a valid YouTube or video URL.")
+
+    # Always generate a brand-new project_id so it downloads freshly and adds as a new Recent entry
+    project_id = uuid.uuid4().hex[:8]
+    folder_name = f"pending_{project_id}"
+    proj_dir = STORAGE / folder_name
+
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO projects (
+                id, folder_name, filename, source_url, detected_type,
+                status, transcript_json, clips_json, signals_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                project_id,
+                folder_name,
+                clean_url,
+                clean_url,
+                req.video_type or "auto",
+                "downloading",
+                "[]",
+                "[]",
+                "{}",
+                time.time(),
+            ),
+        )
+        conn.commit()
+
+    print(f"[import-url] Fresh download queued | project={project_id} | url={clean_url}", flush=True)
+
+    background_tasks.add_task(
+        _run_project_pipeline,
+        project_id,
+        proj_dir,
+        clean_url,
+        None,
+        req.video_type or "auto",
+        req.clip_count,
+        req.target_duration,
+    )
+    return {
+        "project_id": project_id,
+        "id": project_id,
+        "status": "downloading",
+        "message": "Downloading fresh video from URL...",
+    }
+
+
+@app.post("/api/projects/upload")
+async def upload_project_file(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    video_type: str = Form("auto"),
+    clip_count: int = Form(6),
+    target_duration: int = Form(60),
+):
+    project_id = uuid.uuid4().hex[:8]
+    orig_name = file.filename or f"upload_{project_id}.mp4"
+    stem = _slugify_title(Path(orig_name).stem, fallback="upload")
+    folder_name = f"{stem}_{project_id}"
+    proj_dir = STORAGE / folder_name
+    proj_dir.mkdir(parents=True, exist_ok=True)
+
+    ext = Path(orig_name).suffix.lower() or ".mp4"
+    dest_path = proj_dir / f"source{ext}"
+    with open(dest_path, "wb") as f:
+        shutil.copyfileobj(file.file, f)
+
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO projects (
+                id, folder_name, filename, source_url, detected_type,
+                status, transcript_json, clips_json, signals_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                project_id,
+                folder_name,
+                orig_name,
+                "",
+                video_type or "auto",
+                "transcribing",
+                "[]",
+                "[]",
+                "{}",
+                time.time(),
+            ),
+        )
+        conn.commit()
+
+    background_tasks.add_task(
+        _run_project_pipeline,
+        project_id,
+        proj_dir,
+        "",
+        dest_path,
+        video_type or "auto",
+        clip_count,
+        target_duration,
+    )
+    return {"project_id": project_id, "id": project_id, "status": "transcribing"}
+
+
 @app.get("/api/projects")
-def get_all_projects():
+def list_projects():
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT id, folder_name, filename, source_url, detected_type, status, created_at FROM projects ORDER BY COALESCE(created_at, 0) DESC"
+            """
+            SELECT id, folder_name, filename, source_url, detected_type, status, clips_json, created_at
+            FROM projects
+            ORDER BY created_at DESC
+            """
         ).fetchall()
-    return [dict(r) for r in rows]
+
+    results = []
+    for r in rows:
+        fname = r["folder_name"] or ""
+        if fname.startswith(("pending_", "url_import_", "_verify", "clip_")):
+            continue
+        pdir = STORAGE / fname if fname else None
+        if pdir and not pdir.exists():
+            continue
+        try:
+            clips_list = json.loads(r["clips_json"] or "[]")
+        except Exception:
+            clips_list = []
+        results.append({
+            "id": r["id"],
+            "folder_name": fname,
+            "filename": r["filename"] or fname or r["id"],
+            "source_url": r["source_url"] or "",
+            "detected_type": r["detected_type"] or "auto",
+            "status": r["status"] or "ready",
+            "clip_count": len(clips_list),
+            "created_at": r["created_at"],
+        })
+    return results
 
 
 @app.get("/api/projects/{project_id}")

@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import React, { useState, useRef, useEffect } from "react";
 
@@ -86,6 +86,7 @@ export default function StudioPage() {
   const [health, setHealth] = useState<{ ffmpeg: boolean; ollama: boolean } | null>(null);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [projectId, setProjectId] = useState<string | null>(null);
+  const [didInitialAutoLoad, setDidInitialAutoLoad] = useState<boolean>(false);
   const [filename, setFilename] = useState<string>("");
   const [status, setStatus] = useState<string>("idle");
   const [detectedType, setDetectedType] = useState<string>("auto");
@@ -248,7 +249,12 @@ export default function StudioPage() {
         setStatus(data.status);
         if (data.filename) setFilename(data.filename);
         if (data.detected_type) setDetectedType(data.detected_type);
-        if (data.status === "ready") {
+        if (typeof data.status === "string" && data.status.startsWith("error:")) {
+        setStatus("idle");
+        alert(data.status);
+        return;
+      }
+      if (data.status === "ready") {
           setVideoUrl(data.video_url);
           setWords(data.words || []);
           const loadedClips = data.clips || [];
@@ -282,6 +288,7 @@ export default function StudioPage() {
   }, [projectId, renderingIndices.length, renderingAll]);
 
   async function loadProject(id: string) {
+    setDidInitialAutoLoad(true);
     const res = await fetch(`${API}/api/projects/${id}`);
     if (!res.ok) return;
     const data = await res.json();
@@ -333,31 +340,92 @@ export default function StudioPage() {
     refreshProjects(true);
   }
 
-  async function handleImportUrl() {
-    if (!youtubeUrl.trim()) return;
-    setStatus("Checking cache / downloading...");
-    setFilename(youtubeUrl.trim());
-    setEditedCutUrl(null);
-    setZipUrl(null);
-    setAiOutput("");
-    const res = await fetch(`${API}/api/import-url`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        url: youtubeUrl.trim(),
-        video_type: videoType,
-        clip_count: clipCount,
-        target_duration: targetDuration,
-      }),
-    });
-    const data = await res.json();
-    if (data.reused && data.status === "ready") {
-      await loadProject(data.project_id);
-    } else {
-      setProjectId(data.project_id);
-      setStatus("processing");
+  async function handleImportUrl(e?: React.FormEvent) {
+    if (e) e.preventDefault();
+    const exactInput = document.querySelector('input[placeholder*="YouTube"]') as HTMLInputElement | null;
+    const rawTyped = (exactInput ? exactInput.value : (videoUrl || "")).trim();
+    const targetUrl = rawTyped;
+    if (!targetUrl) {
+      alert("Please paste a YouTube or external video URL in the 'YouTube / Media URL...' box first.");
+      return;
     }
-    refreshProjects(true);
+    if (targetUrl.includes("127.0.0.1:8000/files/") || targetUrl.includes("localhost:8000/files/")) {
+      alert("Please paste an external YouTube or video URL, not an internal local clip file URL.");
+      return;
+    }
+
+    // Lock out initial recent auto-load so this fresh download owns the workspace
+    setDidInitialAutoLoad(true);
+    setProjectId(null);
+    setStatus("downloading");
+    setClips([]);
+    setWords([]);
+    setZipUrl(null);
+    setSelectedClipIndices([]);
+
+    try {
+      const res = await fetch(`${API}/api/projects/import-url`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: targetUrl,
+          youtube_url: targetUrl,
+          fresh_download: true,
+          request_nonce: Date.now(),
+          video_type: videoType,
+          clip_count: clipCount,
+          target_duration: targetDuration,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatus("idle");
+        alert(data.detail || "Failed to start URL download.");
+        return;
+      }
+
+      const pid = data.project_id || data.id;
+      if (!pid) {
+        setStatus("idle");
+        alert("Backend did not return a project ID.");
+        return;
+      }
+
+      setProjectId(pid); if (exactInput) exactInput.value = ""; setVideoUrl("");
+      setVideoUrl(""); setYoutubeUrl("");
+
+      const pollInterval = window.setInterval(async () => {
+        try {
+          const pRes = await fetch(`${API}/api/projects/${pid}`);
+          if (!pRes.ok) return;
+          const pData = await pRes.json();
+
+          if (typeof pData.status === "string" && pData.status.startsWith("error:")) {
+            window.clearInterval(pollInterval);
+            setStatus("idle");
+            alert(pData.status);
+            return;
+          }
+
+          if (pData.status === "downloading" || pData.status === "transcribing") {
+            setStatus(pData.status);
+            return;
+          }
+
+          if (pData.status === "ready") {
+            window.clearInterval(pollInterval);
+            await loadProject(pid);
+            
+          }
+        } catch (pollErr) {
+          console.error("Polling error:", pollErr);
+        }
+      }, 2000);
+    } catch (err) {
+      console.error("Import URL failed:", err);
+      setStatus("idle");
+      alert("Network error connecting to backend on port 8000.");
+    }
   }
 
   async function uploadAsset(file: File | undefined, endpoint: string, onDone: (data: any) => void) {
@@ -709,22 +777,6 @@ export default function StudioPage() {
         <div className="flex flex-wrap items-center gap-2">
           {projects.length > 0 && (
             <>
-              <button
-                type="button"
-                onClick={() => {
-                  setProjectId(null);
-                  setStatus("idle");
-                  setWords([]);
-                  setClips([]);
-                  setVideoUrl("");
-                  setEditedCutUrl(null);
-                  setZipUrl(null);
-                }}
-                title="Open Studio Dropzone for a new video"
-                className="bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs px-2.5 py-2 rounded-lg text-zinc-200"
-              >
-                + New
-              </button>
               <select
                 value={projectId || ""}
                 onChange={(e) => e.target.value && loadProject(e.target.value)}
@@ -803,12 +855,10 @@ export default function StudioPage() {
               placeholder="YouTube / Media URL..."
               className="bg-transparent px-3 py-2 text-xs w-48 focus:outline-none"
             />
-            <button
+            <button type="button"
               onClick={handleImportUrl}
               className="bg-zinc-800 hover:bg-zinc-700 px-3 py-2 text-xs font-medium border-l border-zinc-700"
-            >
-              Import URL
-            </button>
+            >Import URL</button>
           </div>
 
           <label className="bg-blue-600 hover:bg-blue-500 px-4 py-2 rounded-lg text-sm font-medium cursor-pointer">
@@ -1610,6 +1660,9 @@ export default function StudioPage() {
     </main>
   );
 }
+
+
+
 
 
 
