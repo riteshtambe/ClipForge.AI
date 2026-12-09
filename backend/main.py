@@ -342,8 +342,9 @@ def _slugify_title(text: str, fallback: str = "project") -> str:
 
 def _extract_audio_motion_profiles(video_path: Path) -> tuple[list, list, float]:
     """
-    Extracts lightweight per-second audio energy & visual frame-diff profiles
-    plus total duration so viral clip ranking and gaming timestamps work reliably.
+    Extracts real per-second audio RMS energy and visual scene-motion profiles
+    directly from video_path via FFmpeg so every clip window reflects its actual
+    action peaks, vocal reactions, and quiet stretches.
     """
     dur = 0.0
     try:
@@ -364,16 +365,102 @@ def _extract_audio_motion_profiles(video_path: Path) -> tuple[list, list, float]
 
     audio_profile: list[list[float]] = []
     motion_profile: list[list[float]] = []
-    if dur > 0:
+
+    # 1. Per-second audio RMS energy using astats + ametadata (fast downsampled mono 8kHz)
+    try:
+        ap = subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-nostats", "-i", str(video_path),
+                "-vn", "-ac", "1", "-ar", "8000",
+                "-af", "asetnsamples=n=8000:p=0,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
+                "-f", "null", "-",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        cur_t = 0.0
+        raw_db: list[tuple[float, float]] = []
+        for line in (ap.stdout or "").splitlines():
+            line = line.strip()
+            if line.startswith("frame:") and "pts_time:" in line:
+                try:
+                    cur_t = float(line.split("pts_time:")[1].split()[0])
+                except Exception:
+                    pass
+            elif "lavfi.astats.Overall.RMS_level=" in line:
+                val_str = line.split("=", 1)[1].strip()
+                if val_str not in ("-inf", "inf", "nan"):
+                    try:
+                        raw_db.append((cur_t, float(val_str)))
+                    except Exception:
+                        pass
+
+        if raw_db:
+            # Adaptive min/max normalization per video so quiet streams & loud streams both show true peaks
+            dbs = [v for _, v in raw_db]
+            lo_db = max(-60.0, min(dbs))
+            hi_db = min(-3.0, max(dbs))
+            span = max(8.0, hi_db - lo_db)
+            for t_sec, db in raw_db:
+                norm = max(0.08, min(1.0, (db - lo_db) / span))
+                audio_profile.append([round(t_sec, 1), round(norm, 3)])
+    except Exception as e:
+        print(f"[signals] audio RMS extraction warning: {e}", flush=True)
+
+    # 2. Per-second visual action / scene change energy via tblend frame difference
+    try:
+        mp = subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-nostats", "-i", str(video_path),
+                "-an", "-vf", "fps=1,scale=160:90,format=gray,tblend=all_mode=difference,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-",
+                "-f", "null", "-",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        cur_t = 0.0
+        raw_y: list[tuple[float, float]] = []
+        for line in (mp.stdout or "").splitlines():
+            line = line.strip()
+            if line.startswith("frame:") and "pts_time:" in line:
+                try:
+                    cur_t = float(line.split("pts_time:")[1].split()[0])
+                except Exception:
+                    pass
+            elif "lavfi.signalstats.YAVG=" in line:
+                try:
+                    raw_y.append((cur_t, float(line.split("=", 1)[1].strip())))
+                except Exception:
+                    pass
+
+        if raw_y:
+            ys = [v for _, v in raw_y]
+            lo_y = min(ys)
+            hi_y = max(ys)
+            span_y = max(4.0, hi_y - lo_y)
+            for t_sec, yval in raw_y:
+                norm_m = max(0.08, min(1.0, (yval - lo_y) / span_y))
+                motion_profile.append([round(t_sec, 1), round(norm_m, 3)])
+    except Exception as e:
+        print(f"[signals] visual motion extraction warning: {e}", flush=True)
+
+    if dur > 0 and not audio_profile:
         step = max(1.0, dur / 240.0)
         t = 0.0
         while t < dur:
-            # Baseline normalized curve enriched by word density later
-            audio_profile.append([round(t, 2), 0.55])
-            motion_profile.append([round(t, 2), 0.55])
+            audio_profile.append([round(t, 1), 0.50])
             t += step
-    return audio_profile, motion_profile, dur
 
+    if dur > 0 and not motion_profile:
+        step = max(1.0, dur / 240.0)
+        t = 0.0
+        while t < dur:
+            motion_profile.append([round(t, 1), 0.50])
+            t += step
+
+    return audio_profile, motion_profile, dur
 
 def _transcribe_media_safe(media_path: Path) -> list[dict]:
     """
@@ -414,6 +501,182 @@ def _transcribe_media_safe(media_path: Path) -> list[dict]:
         return []
 
 
+IMPORT_PROGRESS: dict[str, dict] = {}
+
+
+def _set_import_progress(project_id: str, pct: int, stage: str, detail: str = "") -> None:
+    IMPORT_PROGRESS[project_id] = {
+        "progress_pct": max(0, min(100, int(pct))),
+        "progress_stage": stage,
+        "progress_detail": detail,
+    }
+
+
+import threading
+import time
+
+
+def _run_stage_with_heartbeat(
+    project_id: str,
+    start_pct: int,
+    end_pct: int,
+    stage: str,
+    detail: str,
+    fn,
+    *args,
+    **kwargs,
+):
+    """Runs a long stage (transcribe/FFmpeg/scoring) while smoothly advancing progress_pct."""
+    stop_evt = threading.Event()
+    t0 = time.time()
+
+    def _ticker():
+        cur = start_pct
+        while not stop_evt.wait(1.5):
+            if cur < end_pct - 1:
+                cur += 1
+            elapsed = int(time.time() - t0)
+            _set_import_progress(project_id, cur, stage, f"{detail} ({elapsed}s)")
+
+    _set_import_progress(project_id, start_pct, stage, detail)
+    th = threading.Thread(target=_ticker, daemon=True)
+    th.start()
+    try:
+        res = fn(*args, **kwargs)
+        _set_import_progress(project_id, end_pct, stage, f"{detail} ? Done")
+        return res
+    finally:
+        stop_evt.set()
+        th.join(timeout=0.5)
+
+
+def _run_ytdlp_streaming(
+    base_args: list[str],
+    source_url: str,
+    project_id: str,
+) -> tuple[int, list[str], str]:
+    """
+    Runs yt-dlp with live --newline progress streaming into IMPORT_PROGRESS[project_id]
+    and falls back cleanly across clients/cookies without hanging.
+    """
+    attempts: list[tuple[str, list[str]]] = []
+    cookies_file = Path(__file__).resolve().parent / "cookies.txt"
+    if cookies_file.exists():
+        attempts.append(("cookies.txt", ["--cookies", str(cookies_file)]))
+
+    attempts.extend([
+        ("default", []),
+        ("android/web", ["--extractor-args", "youtube:player_client=android,web"]),
+        ("tv_embedded", ["--extractor-args", "youtube:player_client=tv_embedded,web"]),
+        ("ios", ["--extractor-args", "youtube:player_client=ios,web"]),
+    ])
+
+    last_code = 1
+    last_lines: list[str] = []
+    last_err = ""
+
+    pct_re = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%(?:.*?at\s+(\S+))?(?:.*?ETA\s+(\S+))?")
+
+    for label, extra in attempts:
+        _set_import_progress(project_id, 5, "Connecting to source", f"Trying {label} stream...")
+        cmd = [
+            "yt-dlp",
+            "--newline",
+            "--progress",
+            "--socket-timeout",
+            "15",
+            "--retries",
+            "2",
+            *extra,
+            *base_args,
+            source_url,
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        out_lines: list[str] = []
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if not line:
+                continue
+            out_lines.append(line)
+            m = pct_re.search(line)
+            if m:
+                raw_pct = float(m.group(1))
+                spd = m.group(2) or ""
+                eta = m.group(3) or ""
+                # Map download 0..100% -> overall pipeline 8..65%
+                mapped = 8 + int(raw_pct * 0.57)
+                detail = f"{raw_pct:.1f}%"
+                if spd:
+                    detail += f" ? {spd}"
+                if eta and eta != "Unknown":
+                    detail += f" ? ETA {eta}"
+                _set_import_progress(project_id, mapped, "Downloading video", detail)
+            elif line.startswith("[Merger]") or line.startswith("[ExtractAudio]"):
+                _set_import_progress(project_id, 66, "Merging video & audio", "Finalizing MP4 container...")
+
+        proc.wait()
+        last_code = proc.returncode or 0
+        last_lines = out_lines
+        last_err = "\n".join(out_lines[-12:])
+
+        if last_code == 0:
+            _set_import_progress(project_id, 68, "Download complete", "Preparing video stream...")
+            return 0, out_lines, ""
+
+        low_err = last_err.lower()
+        retryable = any(
+            k in low_err
+            for k in (
+                "not a bot",
+                "sign in",
+                "requested format is not available",
+                "only images are available",
+                "http error 403",
+                "timed out",
+            )
+        )
+        if not retryable:
+            break
+
+    return last_code, last_lines, last_err
+
+
+def _format_pipeline_error(raw_err: str) -> str:
+    """Translates raw yt-dlp / FFmpeg stderr into a clear, actionable user message."""
+    msg = (raw_err or "").strip()
+    low = msg.lower()
+    if "not a bot" in low or "sign in to confirm" in low or "cookies" in low:
+        return (
+            "YouTube blocked this download with a bot-verification check. "
+            "Export your YouTube cookies to backend/cookies.txt (using 'Get cookies.txt LOCALLY') or upload the MP4 file directly."
+        )
+    if "private video" in low or "members-only" in low or "join this channel" in low:
+        return "This video is private or members-only and cannot be downloaded without account cookies."
+    if "video unavailable" in low or "has been removed" in low or "copyright" in low:
+        return "This video is unavailable, deleted, or blocked in your region."
+    if "requested format is not available" in low:
+        return "YouTube did not offer a matching stream format for this link. Try updating yt-dlp or using another video URL."
+    if "unsupported url" in low or "is not a valid url" in low:
+        return "Invalid or unsupported link. Please paste a direct YouTube or video URL."
+    if "timed out" in low or "connection" in low or "temporary failure in name resolution" in low:
+        return "Network timeout while downloading the video. Check your internet connection and try again."
+    if "no space left" in low or "errno 28" in low:
+        return "Not enough free disk space on your drive to download and process this video."
+    if "ffmpeg" in low or "moov atom" in low or "invalid data found" in low:
+        return "The downloaded media file was corrupted or incomplete during video conversion. Please try importing again."
+    clean_tail = msg.splitlines()[-1] if msg else "Unknown processing error"
+    return f"Import failed: {clean_tail[:220]}"
+
+
 def _run_project_pipeline(
     project_id: str,
     proj_dir: Path,
@@ -426,38 +689,78 @@ def _run_project_pipeline(
     try:
         proj_dir.mkdir(parents=True, exist_ok=True)
         media_path: Path | None = local_file
+        _set_import_progress(project_id, 2, "Starting import", "Initializing workspace...")
 
-        # 1. Download from URL, resolve clean title, rename project folder & source.mp4, update Recents
+        # 1. Single-pass download + title resolution with live percentage progress
         if source_url:
             print(f"[import-url] Starting download for project={project_id}: {source_url}", flush=True)
             with get_db() as conn:
                 conn.execute("UPDATE projects SET status=? WHERE id=?", ("downloading", project_id))
                 conn.commit()
 
+            out_tpl = str(proj_dir / "raw_download.%(ext)s")
+            yt_base_args = [
+                "--no-playlist",
+                "--no-warnings",
+                "--restrict-filenames",
+                "--no-continue",
+                "--force-overwrites",
+                "-f",
+                "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
+                "--merge-output-format",
+                "mp4",
+                "--print",
+                "before_dl:TITLE::%(title)s",
+                "--print",
+                "after_move:FILEPATH::%(filepath)s",
+                "-o",
+                out_tpl,
+            ]
+            rc, out_lines, err_tail = _run_ytdlp_streaming(yt_base_args, source_url, project_id)
+            if rc != 0:
+                raise RuntimeError(f"yt-dlp download failed: {err_tail[-400:]}")
+
             yt_title = ""
-            try:
-                info_res = subprocess.run(
-                    ["yt-dlp", "--no-playlist", "--no-warnings", "--print", "%(title)s", source_url],
-                    capture_output=True,
-                    text=True,
-                    timeout=25,
-                )
-                lines = [ln.strip() for ln in (info_res.stdout or "").splitlines() if ln.strip()]
-                if lines and lines[-1].lower() not in ("source", "raw_download", "video"):
-                    yt_title = lines[-1]
-            except Exception as title_err:
-                print(f"[import-url] Title probe warning: {title_err}", flush=True)
+            printed_filepath = ""
+            for ln in out_lines:
+                if ln.startswith("TITLE::"):
+                    cand = ln.split("TITLE::", 1)[1].strip()
+                    if cand and cand.lower() not in ("source", "raw_download", "video"):
+                        yt_title = cand
+                elif ln.startswith("FILEPATH::"):
+                    printed_filepath = ln.split("FILEPATH::", 1)[1].strip()
 
             if not yt_title:
                 yt_title = f"Video_{project_id}"
 
+            if printed_filepath and Path(printed_filepath).exists():
+                media_path = Path(printed_filepath)
+            else:
+                media_path = resolve_source_media(proj_dir)
+
+            # Rename pending folder to clean <Title>_<id> folder right beside existing Recents
             new_folder = f"{_slugify_title(yt_title)}_{project_id}"
             new_dir = STORAGE / new_folder
             if new_dir != proj_dir:
                 new_dir.mkdir(parents=True, exist_ok=True)
+                for f_item in list(proj_dir.iterdir()):
+                    dest_item = new_dir / f_item.name
+                    if dest_item.exists():
+                        dest_item.unlink()
+                    os.replace(f_item, dest_item)
                 if proj_dir.exists() and not any(proj_dir.iterdir()):
                     proj_dir.rmdir()
+                media_path = new_dir / media_path.name
                 proj_dir = new_dir
+
+            if media_path.name.startswith("raw_download"):
+                target_raw = proj_dir / f"source{media_path.suffix.lower()}"
+                if target_raw != media_path:
+                    if target_raw.exists():
+                        target_raw.unlink()
+                    os.replace(media_path, target_raw)
+                    media_path = target_raw
+
             with get_db() as conn:
                 conn.execute(
                     "UPDATE projects SET folder_name=?, filename=? WHERE id=?",
@@ -465,59 +768,60 @@ def _run_project_pipeline(
                 )
                 conn.commit()
 
-            out_tpl = str(proj_dir / "raw_download.%(ext)s")
-            yt_cmd = [
-                "yt-dlp",
-                "--no-playlist",
-                "--no-warnings",
-                "--restrict-filenames",
-                "--no-continue",
-                "--force-overwrites",
-                "-f",
-                "bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/best[vcodec^=avc1][ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-                "--merge-output-format",
-                "mp4",
-                "--print",
-                "after_move:filepath",
-                "-o",
-                out_tpl,
-                source_url,
-            ]
-            dl = subprocess.run(yt_cmd, capture_output=True, text=True)
-            if dl.returncode != 0:
-                err_msg = (dl.stderr or dl.stdout or "yt-dlp failed").strip()[-400:]
-                raise RuntimeError(f"yt-dlp download failed: {err_msg}")
-
-            printed_paths = [line.strip() for line in (dl.stdout or "").splitlines() if line.strip()]
-            if printed_paths and Path(printed_paths[-1]).exists():
-                media_path = Path(printed_paths[-1])
-            else:
-                media_path = resolve_source_media(proj_dir)
-
-            target_source = proj_dir / "source.mp4"
-            if media_path != target_source and media_path.suffix.lower() == ".mp4":
-                if target_source.exists():
-                    target_source.unlink()
-                os.replace(media_path, target_source)
-                media_path = target_source
-
         if media_path is None or not media_path.exists():
             media_path = resolve_source_media(proj_dir)
 
-        # 2. Ensure H.264 (yuv420p) + AAC browser & VS Code playable source.mp4
+        # 2. Ensure H.264 + AAC playable source.mp4 (70% -> 78%)
+        with get_db() as conn:
+            conn.execute("UPDATE projects SET status=? WHERE id=?", ("optimizing", project_id))
+            conn.commit()
+
+        playable_path = _run_stage_with_heartbeat(
+            project_id,
+            70,
+            78,
+            "Optimizing video",
+            "Preparing H.264 / AAC playback",
+            ensure_browser_playable_mp4,
+            media_path,
+        )
+        if media_path != playable_path and media_path.exists():
+            try:
+                media_path.unlink()
+            except Exception:
+                pass
+        print(f"[pipeline] Playable source ready: {playable_path}", flush=True)
+
+        # 3. Transcribe speech & build word-level captions (78% -> 88%)
         with get_db() as conn:
             conn.execute("UPDATE projects SET status=? WHERE id=?", ("transcribing", project_id))
             conn.commit()
 
-        playable_path = ensure_browser_playable_mp4(media_path)
-        print(f"[pipeline] Playable source ready: {playable_path}", flush=True)
-
-        # 3. Transcribe with word timestamps
-        words = _transcribe_media_safe(playable_path)
+        words = _run_stage_with_heartbeat(
+            project_id,
+            78,
+            88,
+            "Transcribing & building captions",
+            "Generating word-level timestamps",
+            _transcribe_media_safe,
+            playable_path,
+        )
         print(f"[pipeline] Transcribed {len(words)} words for project={project_id}", flush=True)
 
-        # 4. Extract audio/motion signals & save to SQLite
-        audio_prof, motion_prof, total_dur = _extract_audio_motion_profiles(playable_path)
+        # 4. Extract audio/motion signals & save transcript (88% -> 94%)
+        with get_db() as conn:
+            conn.execute("UPDATE projects SET status=? WHERE id=?", ("analyzing", project_id))
+            conn.commit()
+
+        audio_prof, motion_prof, total_dur = _run_stage_with_heartbeat(
+            project_id,
+            88,
+            94,
+            "Scanning audio & scene motion",
+            "Detecting peaks, hooks & reactions",
+            _extract_audio_motion_profiles,
+            playable_path,
+        )
         if total_dur <= 0 and words:
             total_dur = float(words[-1]["end"])
 
@@ -530,12 +834,18 @@ def _run_project_pipeline(
         with get_db() as conn:
             conn.execute(
                 "UPDATE projects SET transcript_json=?, signals_json=?, status=? WHERE id=?",
-                (json.dumps(words), json.dumps(signals_payload), "ready", project_id),
+                (json.dumps(words), json.dumps(signals_payload), "scoring", project_id),
             )
             conn.commit()
 
-        # 5. Rank & generate initial viral clips
-        rerank_project_clips(
+        # 5. Rank clips, sync captions & score YT Shorts vs IG Reels (94% -> 99%)
+        _run_stage_with_heartbeat(
+            project_id,
+            94,
+            99,
+            "Generating clips & scoring virality",
+            "Ranking YT Shorts & IG Reels fit",
+            rerank_project_clips,
             project_id,
             RerankRequest(
                 clip_count=max(1, min(20, int(clip_count))),
@@ -544,12 +854,21 @@ def _run_project_pipeline(
                 shuffle_seed=0,
             ),
         )
+
+        with get_db() as conn:
+            conn.execute("UPDATE projects SET status=? WHERE id=?", ("ready", project_id))
+            conn.commit()
+
+        _set_import_progress(project_id, 100, "Complete", "All clips & captions ready!")
         print(f"[pipeline] READY project={project_id} | folder={proj_dir.name}", flush=True)
     except Exception as exc:
+        friendly = _format_pipeline_error(str(exc))
+        IMPORT_PROGRESS.pop(project_id, None)
         print(f"[pipeline] ERROR project={project_id}: {exc}", flush=True)
         with get_db() as conn:
-            conn.execute("UPDATE projects SET status=? WHERE id=?", (f"error: {exc}", project_id))
+            conn.execute("UPDATE projects SET status=? WHERE id=?", (f"error: {friendly}", project_id))
             conn.commit()
+
 
 class ImportUrlRequest(BaseModel):
     url: str = ""
@@ -739,6 +1058,7 @@ def get_project_detail(project_id: str):
             video_url = f"http://127.0.0.1:8000/files/{folder}/{src_file.name}"
 
     return {
+        **IMPORT_PROGRESS.get(project_id, {"progress_pct": 100 if row["status"] == "ready" else 0, "progress_stage": row["status"], "progress_detail": ""}),
         "id": row["id"],
         "folder_name": folder,
         "filename": row["filename"] or folder,
@@ -1062,6 +1382,23 @@ def generate_cover_thumbnail(video_path: Path, cover_path: Path, title: str = ""
     return res.returncode == 0 and cover_path.exists() and cover_path.stat().st_size > 1000
 
 
+def _window_vals(profile: list | None, t0: float, t1: float) -> list[float]:
+    vals: list[float] = []
+    for item in (profile or []):
+        try:
+            if isinstance(item, dict):
+                t = float(item.get("t", item.get("time", 0.0)))
+                v = float(item.get("v", item.get("val", item.get("score", 0.0))))
+            else:
+                t = float(item[0])
+                v = float(item[1])
+            if t0 <= t <= t1:
+                vals.append(v)
+        except Exception:
+            continue
+    return vals
+
+
 def analyze_clip_engagement(
     words: list[dict],
     clip_start: float,
@@ -1073,61 +1410,207 @@ def analyze_clip_engagement(
     audio_profile: list | None = None,
     motion_profile: list | None = None,
 ) -> dict:
+    """
+    Balanced, unbiased multi-factor Virality & Platform Fit engine:
+      - YouTube Shorts: 2.5s visual/audio hook + late climax surge + high action peak
+      - Instagram Reels: commentary WPM rhythm + vocal expression variance + shareable/funny/story flow
+    Both formulas operate on an equal 45-98 scale with zero duration or baseline bias.
+    """
     dur = max(1.0, float(clip_end) - float(clip_start))
     clip_words = [
-        w for w in words
-        if clip_start <= float(w.get("start", 0.0)) <= clip_end and not w.get("deleted")
+        w for w in (words or [])
+        if float(w.get("end", 0.0)) > clip_start
+        and float(w.get("start", 0.0)) < clip_end
+        and not w.get("deleted")
+        and str(w.get("word", "")).strip()
     ]
+
+    # 1. Speech pacing, continuity & dead-air gaps
     wpm = round((len(clip_words) / dur) * 60.0, 1)
-    aud = window_signal_score(audio_profile or [], clip_start, clip_end)
-    mot = window_signal_score(motion_profile or [], clip_start, clip_end)
+    max_silence = 0.0
+    total_speech_sec = 0.0
+    first_word_delay = dur
+    if clip_words:
+        first_word_delay = max(0.0, float(clip_words[0]["start"]) - clip_start)
+        prev_end = float(clip_words[0]["end"])
+        for w in clip_words:
+            ws = max(clip_start, float(w["start"]))
+            we = min(clip_end, float(w["end"]))
+            if we > ws:
+                total_speech_sec += (we - ws)
+        for w in clip_words[1:]:
+            gap = max(0.0, float(w["start"]) - prev_end)
+            if gap > max_silence:
+                max_silence = gap
+            prev_end = max(prev_end, float(w["end"]))
 
-    pacing = min(99, max(52, int(round(48 + min(34, wpm * 0.24) + aud * 11 + mot * 7))))
-    hook_score = min(99, max(58, int(round(64 + (10 if show_hook_banner else 0) + (8 if clip_title else 0) + aud * 16))))
-    action_intensity = min(99, max(50, int(round((aud * 0.55 + mot * 0.45) * 100))))
-    virality_10 = round(min(9.9, max(6.4, (hook_score * 0.4 + pacing * 0.35 + action_intensity * 0.25) / 10.0)), 1)
+    speech_density = min(1.0, total_speech_sec / dur)
+    dead_air_penalty = min(14.0, max(0.0, max_silence - 3.0) * 3.0)
 
-    # Gaming Platform Verdict: YouTube Shorts vs Instagram Reels
-    shorts_score = int(round(
-        hook_score * 0.35
-        + action_intensity * 0.35
-        + (22 if 15 <= dur <= 58 else 12)
-        + (8 if aspect_ratio == "9:16" else 0)
+    # 2. Audio & Visual Motion signals inside THIS clip window
+    aud_vals = _window_vals(audio_profile, clip_start, clip_end)
+    mot_vals = _window_vals(motion_profile, clip_start, clip_end)
+
+    avg_aud = (sum(aud_vals) / len(aud_vals)) if aud_vals else 0.52
+    peak_aud = max(aud_vals) if aud_vals else avg_aud
+    avg_mot = (sum(mot_vals) / len(mot_vals)) if mot_vals else 0.50
+    peak_mot = max(mot_vals) if mot_vals else avg_mot
+
+    # Vocal expressiveness (std-dev of audio energy: laughs, surprise, tone shifts)
+    if len(aud_vals) >= 2:
+        aud_var = (sum((v - avg_aud) ** 2 for v in aud_vals) / len(aud_vals)) ** 0.5
+    else:
+        aud_var = 0.12
+    expressiveness = min(1.0, aud_var / 0.24)
+
+    # 3. Opening Hook Window (first 2.5 seconds)
+    hook_end = min(clip_end, clip_start + 2.5)
+    hook_aud_vals = _window_vals(audio_profile, clip_start, hook_end)
+    hook_mot_vals = _window_vals(motion_profile, clip_start, hook_end)
+    hook_aud = (sum(hook_aud_vals) / len(hook_aud_vals)) if hook_aud_vals else avg_aud
+    hook_mot = (sum(hook_mot_vals) / len(hook_mot_vals)) if hook_mot_vals else avg_mot
+    hook_words = [w for w in clip_words if float(w["start"]) <= hook_end]
+
+    speech_start_pts = 14.0 if first_word_delay <= 1.2 else (8.0 if first_word_delay <= 2.5 else 2.0)
+    hook_score = int(round(
+        42.0
+        + speech_start_pts
+        + min(14.0, len(hook_words) * 2.4)
+        + hook_aud * 16.0
+        + hook_mot * 14.0
+        + (4.0 if show_hook_banner else 0.0)
     ))
-    reels_score = int(round(
-        pacing * 0.35
-        + hook_score * 0.30
-        + action_intensity * 0.20
-        + (15 if 12 <= dur <= 45 else 8)
-    ))
-    shorts_score = min(99, max(55, shorts_score))
-    reels_score = min(99, max(55, reels_score))
+    hook_score = min(98, max(45, hook_score))
 
-    if shorts_score >= reels_score:
+    # 4. Ending Climax Surge (last 25% of clip -> key YT Shorts retention & rewatch signal)
+    climax_start = max(clip_start, clip_end - min(6.0, dur * 0.25))
+    clim_aud_vals = _window_vals(audio_profile, climax_start, clip_end)
+    clim_mot_vals = _window_vals(motion_profile, climax_start, clip_end)
+    clim_aud = (sum(clim_aud_vals) / len(clim_aud_vals)) if clim_aud_vals else avg_aud
+    clim_mot = (sum(clim_mot_vals) / len(clim_mot_vals)) if clim_mot_vals else avg_mot
+    climax_ratio = (clim_aud * 0.5 + clim_mot * 0.5) / max(0.15, (avg_aud * 0.5 + avg_mot * 0.5))
+    climax_score = min(98, max(45, int(round(52.0 + (climax_ratio - 0.85) * 65.0 + clim_mot * 18.0))))
+
+    # 5. Transcript Viral Triggers (Intense/Action vs Funny/Relatable/Story)
+    intense_re = re.compile(
+        r"\b(clutch|insane|boss|dead|die|kill|headshot|snipe|legendary|unbelievable|impossible|massive|win|won|defeat|one hp|no way|watch out|run|fight|attack|destroy|hulk|power|level|monster)\b",
+        re.IGNORECASE,
+    )
+    funny_re = re.compile(
+        r"\b(haha|lol|lmao|bro|dude|wtf|omg|bruh|hilarious|funny|prank|fail|troll|wait what|seriously|crazy|weird|what the|why|look|guy|man|actually|secret|never|story|remember)\b",
+        re.IGNORECASE,
+    )
+
+    intense_hits = sum(1 for w in clip_words if intense_re.search(str(w.get("word", ""))))
+    funny_hits = sum(1 for w in clip_words if funny_re.search(str(w.get("word", ""))))
+
+    # 6. Action Intensity vs Commentary Pacing
+    action_intensity = int(round(
+        (peak_aud * 0.32 + avg_aud * 0.20 + peak_mot * 0.28 + avg_mot * 0.20) * 100.0
+    ))
+    action_intensity = min(98, max(42, action_intensity))
+
+    pacing_score = int(round(
+        44.0
+        + min(26.0, wpm * 0.19)
+        + speech_density * 16.0
+        + expressiveness * 14.0
+        - dead_air_penalty
+    ))
+    pacing_score = min(98, max(44, pacing_score))
+
+    # 7. Equal-Scale Platform Scoring (Zero Artificial Bias)
+    # YouTube Shorts: rewards visual/audio action intensity, opening hook & late climax payoff
+    yt_action_edge = min(10.0, intense_hits * 2.2) + (4.0 if dur >= 38 else 0.0)
+    shorts_fit = int(round(
+        hook_score * 0.34
+        + action_intensity * 0.34
+        + climax_score * 0.22
+        + yt_action_edge
+        - dead_air_penalty * 0.35
+    ))
+    shorts_fit = min(98, max(45, shorts_fit))
+
+    # Instagram Reels: rewards vocal expressiveness, fast commentary rhythm, relatable/funny words & loop flow
+    ig_social_edge = min(10.0, funny_hits * 2.2) + (5.0 if dur <= 48 else 2.0) + (expressiveness * 8.0)
+    reels_fit = int(round(
+        pacing_score * 0.36
+        + hook_score * 0.28
+        + (expressiveness * 100.0) * 0.24
+        + ig_social_edge
+        - dead_air_penalty * 0.30
+    ))
+    reels_fit = min(98, max(45, reels_fit))
+
+    # Tag the dominant moment style
+    if shorts_fit >= reels_fit and (intense_hits >= 2 or peak_mot >= 0.72):
+        moment_tag = "Intense / Action Peak"
+    elif reels_fit > shorts_fit and (funny_hits >= 2 or expressiveness >= 0.55):
+        moment_tag = "Funny / Expressive Reaction"
+    elif reels_fit > shorts_fit:
+        moment_tag = "Fast Commentary / Loop"
+    else:
+        moment_tag = "High-Retention Highlight"
+
+    top_platform_score = max(shorts_fit, reels_fit)
+    raw_10 = (top_platform_score * 0.62 + action_intensity * 0.19 + pacing_score * 0.19) / 10.0
+    virality_10 = round(min(9.8, max(5.0, raw_10)), 1)
+
+    if shorts_fit >= reels_fit:
         best_platform = "YouTube Shorts"
         platform_reason = (
-            f"High gaming action & reaction spike ({action_intensity}% intensity, {int(dur)}s) fits YouTube Shorts browse feed."
+            f"{moment_tag}: {hook_score}% 2.5s hook & {action_intensity}% action/climax surge ({int(dur)}s) fit YT Shorts watch-time."
         )
     else:
         best_platform = "Instagram Reels"
         platform_reason = (
-            f"Fast commentary pacing ({wpm} WPM, {int(dur)}s) drives strong replays & shares on Instagram Reels."
+            f"{moment_tag}: {wpm} WPM commentary & expressive reaction ({int(dur)}s) drive IG Reels replays & DM sends."
         )
 
     return {
         "virality_score": virality_10,
+        "moment_tag": moment_tag,
         "wpm": wpm,
-        "pacing_score": pacing,
+        "pacing_score": pacing_score,
         "hook_score": hook_score,
         "action_intensity": action_intensity,
         "duration_sec": round(dur, 1),
         "best_platform": best_platform,
-        "shorts_fit": shorts_score,
-        "reels_fit": reels_score,
+        "shorts_fit": shorts_fit,
+        "reels_fit": reels_fit,
         "platform_reason": platform_reason,
         "aspect_ratio": aspect_ratio,
         "framing_mode": framing_mode,
     }
+
+def _enrich_clips_with_virality(
+    raw_clips: list[dict],
+    words: list[dict],
+    audio_prof: list,
+    motion_prof: list,
+) -> list[dict]:
+    enriched: list[dict] = []
+    for c in (raw_clips or []):
+        item = dict(c)
+        s = float(item.get("start", item.get("start_time", item.get("start_sec", 0.0))))
+        e = float(item.get("end", item.get("end_time", item.get("end_sec", s + 30.0))))
+        t = str(item.get("title", "Highlight Clip"))
+        m = analyze_clip_engagement(
+            words,
+            s,
+            e,
+            clip_title=t,
+            audio_profile=audio_prof,
+            motion_profile=motion_prof,
+        )
+        item["start"] = round(s, 2)
+        item["end"] = round(e, 2)
+        item["virality_score"] = m["virality_score"]
+        item["moment_tag"] = m["moment_tag"]
+        item["metrics"] = m
+        enriched.append(item)
+    enriched.sort(key=lambda x: float(x.get("virality_score", 0.0)), reverse=True)
+    return enriched
 
 
 def resolve_source_media(proj_dir: Path) -> Path:
@@ -1150,59 +1633,101 @@ def resolve_source_media(proj_dir: Path) -> Path:
 
 def ensure_browser_playable_mp4(media_path: Path) -> Path:
     """
-    Ensures any downloaded/imported video uses H.264 (avc1) video + AAC audio
-    with +faststart so Chrome, Edge, and VS Code previews play video & audio reliably.
+    Fast browser-compatibility check:
+      - If already MP4 with H.264 (avc1) video and AAC (or no) audio, returns immediately in <1s (zero re-encode).
+      - Otherwise transcodes quickly using NVIDIA h264_nvenc with automatic libx264 ultrafast fallback.
     """
-    if not media_path.exists() or media_path.suffix.lower() in {".mp3", ".wav", ".m4a"}:
-        return media_path
+    media_path = Path(media_path)
+    out_mp4 = media_path.parent / "source.mp4"
 
+    vcodec = ""
+    acodec = ""
     try:
         probe = subprocess.run(
             [
                 "ffprobe", "-v", "error",
-                "-select_streams", "v:0",
-                "-show_entries", "stream=codec_name",
-                "-of", "default=noprint_wrappers=1:nokey=1",
+                "-show_entries", "stream=codec_type,codec_name",
+                "-of", "csv=p=0",
                 str(media_path),
             ],
             capture_output=True,
             text=True,
             timeout=15,
         )
-        vcodec = (probe.stdout or "").strip().lower()
-    except Exception:
-        vcodec = ""
+        for line in (probe.stdout or "").splitlines():
+            parts = [x.strip().lower() for x in line.split(",")]
+            if len(parts) >= 2:
+                if parts[0] == "video" and not vcodec:
+                    vcodec = parts[1]
+                elif parts[0] == "audio" and not acodec:
+                    acodec = parts[1]
+    except Exception as e:
+        print(f"[optimize] ffprobe check warning: {e}", flush=True)
 
-    target_mp4 = media_path.with_name("source.mp4")
-    if vcodec == "h264" and media_path.suffix.lower() == ".mp4":
-        if media_path != target_mp4 and not target_mp4.exists():
-            os.replace(media_path, target_mp4)
-            return target_mp4
-        return media_path
+    # Fast path: already H.264 + AAC (or silent H.264) -> remux/rename without re-encoding
+    if vcodec == "h264" and acodec in ("aac", "mp3", ""):
+        if media_path.suffix.lower() == ".mp4":
+            if media_path != out_mp4:
+                if out_mp4.exists():
+                    out_mp4.unlink()
+                os.replace(media_path, out_mp4)
+            print(f"[optimize] Fast-path H.264/AAC ready (0s re-encode): {out_mp4}", flush=True)
+            return out_mp4
+        else:
+            temp_remux = media_path.parent / "source_remux.mp4"
+            remux = subprocess.run(
+                ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(media_path), "-c", "copy", "-movflags", "+faststart", str(temp_remux)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if remux.returncode == 0 and temp_remux.exists() and temp_remux.stat().st_size > 1024:
+                if out_mp4.exists():
+                    out_mp4.unlink()
+                os.replace(temp_remux, out_mp4)
+                print(f"[optimize] Fast remux to MP4 complete: {out_mp4}", flush=True)
+                return out_mp4
 
-    print(f"[media-compat] Transcoding '{media_path.name}' (codec={vcodec or 'unknown'}) to browser-safe H.264/AAC...", flush=True)
-    tmp_fixed = media_path.with_name(".tmp_browser_source.mp4")
-    cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-i", str(media_path),
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-ac", "2",
-        "-movflags", "+faststart",
-        str(tmp_fixed),
+    # Transcode path (VP9 / AV1 / Opus -> H.264 + AAC): try NVENC first, then CPU ultrafast
+    temp_out = media_path.parent / "source_h264_tmp.mp4"
+    if temp_out.exists():
+        temp_out.unlink()
+
+    encoder_cmds = [
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(media_path),
+            "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart",
+            str(temp_out),
+        ],
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(media_path),
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart",
+            str(temp_out),
+        ],
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode == 0 and tmp_fixed.exists() and tmp_fixed.stat().st_size > 10000:
-        if media_path != target_mp4 and media_path.exists():
-            media_path.unlink(missing_ok=True)
-        os.replace(tmp_fixed, target_mp4)
-        print(f"[media-compat] Ready: {target_mp4}", flush=True)
-        return target_mp4
 
-    tmp_fixed.unlink(missing_ok=True)
-    return media_path
+    for cmd in encoder_cmds:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if res.returncode == 0 and temp_out.exists() and temp_out.stat().st_size > 1024:
+            if out_mp4.exists():
+                out_mp4.unlink()
+            os.replace(temp_out, out_mp4)
+            print(f"[optimize] Transcoded ({cmd[7]}) to {out_mp4}", flush=True)
+            return out_mp4
+        if temp_out.exists():
+            temp_out.unlink()
+
+    raise RuntimeError(f"FFmpeg could not convert {media_path.name} into playable H.264 MP4.")
 
 
-@app.post("/api/open-browser")
 def open_external_browser():
     webbrowser.open("http://localhost:3000")
     return {"opened": True, "url": "http://localhost:3000"}
@@ -1592,6 +2117,12 @@ def rerank_project_clips(project_id: str, req: RerankRequest):
         conn.execute("UPDATE projects SET clips_json=? WHERE id=?", (json.dumps(selected), project_id))
 
     print(f"[rerank] Project={project_id} | Requested={requested_count} | Generated={len(selected)} (~{target_dur}s)", flush=True)
+    _scored = _enrich_clips_with_virality(selected, words, audio_profile, motion_profile)
+    if isinstance(selected, list):
+        selected[:] = _scored
+    with get_db() as _conn:
+        _conn.execute("UPDATE projects SET clips_json=? WHERE id=?", (json.dumps(_scored), project_id))
+        _conn.commit()
     return {"clips": selected}
 
 

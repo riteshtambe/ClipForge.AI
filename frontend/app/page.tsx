@@ -2,6 +2,28 @@
 
 import React, { useState, useRef, useEffect } from "react";
 
+
+function getClipStartSec(c: any): number {
+  if (!c) return 0;
+  const raw = c.start ?? c.start_time ?? c.start_sec ?? c.begin ?? 0;
+  if (typeof raw === "number" && !Number.isNaN(raw)) return raw;
+  if (typeof raw === "string") {
+    if (raw.includes(":")) {
+      const parts = raw.split(":").map(Number);
+      if (parts.length === 2 && !parts.some(Number.isNaN)) return parts[0] * 60 + parts[1];
+      if (parts.length === 3 && !parts.some(Number.isNaN)) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    }
+    const parsed = parseFloat(raw);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+  return 0;
+}
+
+function getClipVirality(c: any): number {
+  if (!c) return 0;
+  const val = Number(c.metrics?.virality_score ?? c.virality_score ?? 0);
+  return Number.isNaN(val) ? 0 : val;
+}
 const API = "http://127.0.0.1:8000";
 
 type Word = {
@@ -28,6 +50,8 @@ type ClipMetrics = {
 };;
 
 type Clip = {
+  start?: number;
+  moment_tag?: string;
   title: string;
   start_time: number;
   end_time: number;
@@ -87,6 +111,12 @@ export default function StudioPage() {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [projectId, setProjectId] = useState<string | null>(null);
   const [didInitialAutoLoad, setDidInitialAutoLoad] = useState<boolean>(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<{ pct: number; stage: string; detail: string }>({
+    pct: 0,
+    stage: "",
+    detail: "",
+  });
   const [filename, setFilename] = useState<string>("");
   const [status, setStatus] = useState<string>("idle");
   const [detectedType, setDetectedType] = useState<string>("auto");
@@ -163,6 +193,8 @@ export default function StudioPage() {
   const [exportMenuOpen, setExportMenuOpen] = useState<boolean>(false);
   const [selectMode, setSelectMode] = useState<boolean>(false);
   const [selectedClipIndices, setSelectedClipIndices] = useState<number[]>([]);
+  const [clipSortMode, setClipSortMode] = useState<"virality" | "timeline">("virality");
+  const [platformFilter, setPlatformFilter] = useState<"all" | "shorts" | "reels">("all");
 
   // AI Co-Pilot
   const [customAiPrompt, setCustomAiPrompt] = useState<string>("");
@@ -269,7 +301,7 @@ export default function StudioPage() {
         }
       } catch {}
     }, 2500);
-    return () => clearInterval(timer);
+  return () => clearInterval(timer);
   }, [projectId, status]);
 
   useEffect(() => {
@@ -289,6 +321,8 @@ export default function StudioPage() {
 
   async function loadProject(id: string) {
     setDidInitialAutoLoad(true);
+    setImportError(null);
+    setImportError(null);
     const res = await fetch(`${API}/api/projects/${id}`);
     if (!res.ok) return;
     const data = await res.json();
@@ -346,18 +380,21 @@ export default function StudioPage() {
     const rawTyped = (exactInput ? exactInput.value : (videoUrl || "")).trim();
     const targetUrl = rawTyped;
     if (!targetUrl) {
-      alert("Please paste a YouTube or external video URL in the 'YouTube / Media URL...' box first.");
+      setImportError("Please paste a YouTube or video link into the URL box before clicking Import URL.");
       return;
     }
     if (targetUrl.includes("127.0.0.1:8000/files/") || targetUrl.includes("localhost:8000/files/")) {
-      alert("Please paste an external YouTube or video URL, not an internal local clip file URL.");
+      setImportError("That is an internal local clip link. Please paste an external YouTube or video URL.");
       return;
     }
 
     // Lock out initial recent auto-load so this fresh download owns the workspace
     setDidInitialAutoLoad(true);
+    setImportError(null);
+    setImportError(null);
     setProjectId(null);
     setStatus("downloading");
+    setDownloadProgress({ pct: 3, stage: "Connecting to source", detail: "Starting download..." });
     setClips([]);
     setWords([]);
     setZipUrl(null);
@@ -380,14 +417,14 @@ export default function StudioPage() {
       const data = await res.json();
       if (!res.ok) {
         setStatus("idle");
-        alert(data.detail || "Failed to start URL download.");
+        setImportError(data.detail || "Could not start the download. Please check the URL and try again.");
         return;
       }
 
       const pid = data.project_id || data.id;
       if (!pid) {
         setStatus("idle");
-        alert("Backend did not return a project ID.");
+        setImportError("Backend did not return a project ID. Please verify the API server is running.");
         return;
       }
 
@@ -403,28 +440,34 @@ export default function StudioPage() {
           if (typeof pData.status === "string" && pData.status.startsWith("error:")) {
             window.clearInterval(pollInterval);
             setStatus("idle");
-            alert(pData.status);
+            setImportError(String(pData.status).replace(/^error:\s*/i, ""));
             return;
           }
 
-          if (pData.status === "downloading" || pData.status === "transcribing") {
+          if (["downloading", "optimizing", "transcribing", "analyzing", "scoring"].includes(String(pData.status || ""))) {
             setStatus(pData.status);
+            setDownloadProgress((prev) => ({
+              pct: typeof pData.progress_pct === "number" ? Math.max(prev.pct, pData.progress_pct) : prev.pct,
+              stage: pData.progress_stage || (pData.status === "downloading" ? "Downloading video" : "Transcribing & scoring"),
+              detail: pData.progress_detail || "",
+            }));
             return;
           }
 
           if (pData.status === "ready") {
             window.clearInterval(pollInterval);
+            setDownloadProgress({ pct: 100, stage: "Complete", detail: "" });
             await loadProject(pid);
             
           }
         } catch (pollErr) {
           console.error("Polling error:", pollErr);
         }
-      }, 2000);
+      }, 1000);
     } catch (err) {
       console.error("Import URL failed:", err);
       setStatus("idle");
-      alert("Network error connecting to backend on port 8000.");
+      setImportError("Cannot reach the local backend server on port 8000. Make sure Uvicorn is running.");
     }
   }
 
@@ -867,6 +910,43 @@ export default function StudioPage() {
           </label>
         </div>
       </header>
+      {["downloading", "optimizing", "transcribing", "analyzing", "scoring"].includes(status) && (
+        <div className="mx-4 mt-3 px-4 py-3 rounded-lg bg-zinc-900/95 border border-indigo-500/40 text-xs space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="inline-block w-2 h-2 rounded-full bg-indigo-400 animate-ping" />
+              <span className="font-semibold text-indigo-200">
+                {downloadProgress.stage || (status === "downloading" ? "Downloading video..." : "Processing video...")}
+              </span>
+              {downloadProgress.detail && (
+                <span className="text-zinc-400">({downloadProgress.detail})</span>
+              )}
+            </div>
+            <span className="font-mono font-semibold text-indigo-300">{downloadProgress.pct}%</span>
+          </div>
+          <div className="w-full h-2 rounded-full bg-zinc-800 overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-indigo-500 via-blue-500 to-emerald-400 transition-all duration-300 ease-out"
+              style={{ width: `${Math.max(4, Math.min(100, downloadProgress.pct))}%` }}
+            />
+          </div>
+        </div>
+      )}
+      {importError && (
+        <div className="mx-4 mt-3 px-4 py-2.5 rounded-lg bg-red-950/80 border border-red-700/70 text-red-200 text-xs flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <span className="font-semibold text-red-400">Import Error:</span>
+            <span>{importError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setImportError(null)}
+            className="px-2 py-0.5 rounded bg-red-900/60 hover:bg-red-800 text-red-100 text-[11px] font-medium shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {status !== "idle" && status !== "ready" && (
         <div className="p-8 mb-6 text-center border border-zinc-800 rounded-xl bg-zinc-900">
@@ -1378,8 +1458,94 @@ export default function StudioPage() {
               )}
 
               <div className="space-y-3 max-h-[540px] overflow-y-auto pr-1">
-                {clips.map((clip, idx) => (
-                  <div key={idx} className="p-3 bg-zinc-950 rounded-lg border border-zinc-800 space-y-2">
+                {clips.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 mb-2 border-b border-zinc-800/80 text-[11px]">
+                <div className="flex items-center gap-1">
+                  <span className="text-zinc-400 mr-1">Sort:</span>
+                  <button
+                    type="button"
+                    onClick={() => setClipSortMode("virality")}
+                    className={`px-2 py-0.5 rounded border transition ${
+                      clipSortMode === "virality"
+                        ? "bg-indigo-600/30 border-indigo-500 text-indigo-200 font-semibold"
+                        : "bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    Top Virality
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setClipSortMode("timeline")}
+                    className={`px-2 py-0.5 rounded border transition ${
+                      clipSortMode === "timeline"
+                        ? "bg-indigo-600/30 border-indigo-500 text-indigo-200 font-semibold"
+                        : "bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    Timeline
+                  </button>
+                </div>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setPlatformFilter("all")}
+                    className={`px-2 py-0.5 rounded border transition ${
+                      platformFilter === "all"
+                        ? "bg-zinc-700 border-zinc-600 text-white font-semibold"
+                        : "bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    All ({clips.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPlatformFilter("shorts")}
+                    className={`px-2 py-0.5 rounded border transition ${
+                      platformFilter === "shorts"
+                        ? "bg-red-500/20 border-red-500/50 text-red-200 font-semibold"
+                        : "bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    YT Shorts
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPlatformFilter("reels")}
+                    className={`px-2 py-0.5 rounded border transition ${
+                      platformFilter === "reels"
+                        ? "bg-pink-500/20 border-pink-500/50 text-pink-200 font-semibold"
+                        : "bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    IG Reels
+                  </button>
+                </div>
+              </div>
+            )}
+            {clips
+              .map((c, originalIdx) => ({
+                clip: c,
+                idx: originalIdx,
+                startSec: getClipStartSec(c),
+                scoreVal: getClipVirality(c),
+              }))
+              .filter(({ clip }) => {
+                if (platformFilter === "all") return true;
+                const best = String(clip.metrics?.best_platform || "").toLowerCase();
+                if (platformFilter === "shorts") return best.includes("shorts");
+                if (platformFilter === "reels") return best.includes("reels");
+                return true;
+              })
+              .sort((a, b) => {
+                if (clipSortMode === "timeline") {
+                  if (a.startSec !== b.startSec) return a.startSec - b.startSec;
+                  return a.idx - b.idx;
+                }
+                if (b.scoreVal !== a.scoreVal) return b.scoreVal - a.scoreVal;
+                return a.startSec - b.startSec;
+              })
+              .map(({ clip, idx }) => (
+                  <div key={`${clipSortMode}-${idx}-${getClipStartSec(clip)}`} className="p-3 bg-zinc-950 rounded-lg border border-zinc-800 space-y-2">
                     <div className="flex justify-between items-start gap-2">
                       <h3 className="font-medium text-sm">
                         #{idx + 1} {clip.title}
@@ -1396,7 +1562,7 @@ export default function StudioPage() {
                         )}
                         {clip.virality_score && (
                           <span className="text-[11px] bg-indigo-500/20 text-indigo-300 px-1.5 py-0.5 rounded font-semibold">
-                            Clip {idx + 1} / {clips.length}
+                            Clip {idx + 1}/{clips.length} • ★ {(clip.metrics?.virality_score ?? clip.virality_score ?? 7.5).toFixed(1)}/10 • {clip.metrics?.best_platform === "Instagram Reels" ? "IG Reels" : "YT Shorts"}
                           </span>
                         )}
                         <button onClick={() => deleteClip(idx)} className="text-zinc-500 hover:text-red-400 text-xs">
@@ -1481,7 +1647,7 @@ export default function StudioPage() {
                         <div className="bg-zinc-950/90 border border-zinc-800 rounded-lg p-2.5 space-y-2 text-[11px]">
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-semibold text-zinc-200">
-                              🎮 Gaming Performance Matrix
+                              🎮 {clip.metrics.moment_tag || clip.moment_tag || "Viral Moment"}
                             </span>
                             <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-semibold">
                               Best: {clip.metrics.best_platform || "YouTube Shorts"}
