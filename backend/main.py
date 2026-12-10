@@ -57,6 +57,15 @@ app.add_middleware(
 
 app.mount("/files", StaticFiles(directory=str(STORAGE)), name="files")
 
+def _calc_blur_fg_dims(out_w: int, out_h: int, blur_fg_pct: int = 45) -> tuple[int, int]:
+    pct = max(30, min(65, int(blur_fg_pct or 45)))
+    fg_h = int(round(out_h * (pct / 100.0)))
+    fg_h = fg_h - (fg_h % 2)
+    fg_w = int(round(fg_h * (16.0 / 9.0)))
+    fg_w = max(out_w, fg_w - (fg_w % 2))
+    return fg_w, fg_h
+
+
 def get_db():
     conn = sqlite3.connect(str(DB_PATH))
     conn.row_factory = sqlite3.Row
@@ -290,6 +299,7 @@ class RenderClipRequest(BaseModel):
     clip_title: str = ""
     aspect_ratio: str = "9:16"
     framing_mode: str = "crop"
+    blur_fg_pct: int = 45
     split_layout: str = "gamer"
     use_logo: bool = False
     use_outro: bool = False
@@ -302,6 +312,7 @@ class RenderAllRequest(BaseModel):
     export_type: str = "all"
     aspect_ratio: str = "9:16"
     framing_mode: str = "crop"
+    blur_fg_pct: int = 45
     split_layout: str = "gamer"
     use_logo: bool = False
     use_outro: bool = False
@@ -1405,7 +1416,7 @@ def analyze_clip_engagement(
     clip_end: float,
     clip_title: str = "",
     aspect_ratio: str = "9:16",
-    framing_mode: str = "crop",
+    framing_mode: str = "crop", blur_fg_pct: int = 45,
     show_hook_banner: bool = True,
     audio_profile: list | None = None,
     motion_profile: list | None = None,
@@ -1854,7 +1865,7 @@ async def render_clip(project_id: str, req: RenderClipRequest):
             clip_end=safe_end,
             clip_title=req.clip_title,
             aspect_ratio=req.aspect_ratio,
-            framing_mode=req.framing_mode,
+            framing_mode=req.framing_mode, blur_fg_pct=getattr(req, "blur_fg_pct", 45),
             show_hook_banner=req.caption_style.show_hook_banner,
             audio_profile=sig.get("audio_profile", []),
             motion_profile=sig.get("motion_profile", []),
@@ -1995,7 +2006,7 @@ async def render_all_clips(project_id: str, req: RenderAllRequest):
                     clip_end=safe_end,
                     clip_title=c.get("title", ""),
                     aspect_ratio=req.aspect_ratio,
-                    framing_mode=req.framing_mode,
+                    framing_mode=req.framing_mode, blur_fg_pct=getattr(req, "blur_fg_pct", 45),
                     show_hook_banner=req.caption_style.show_hook_banner,
                     audio_profile=sig.get("audio_profile", []),
                     motion_profile=sig.get("motion_profile", []),

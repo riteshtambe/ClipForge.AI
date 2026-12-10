@@ -162,6 +162,7 @@ export default function StudioPage() {
 
   // Framing (Separate Game & Podcast Split Views) + Style + Brand + BG Music
   const [framingMode, setFramingMode] = useState<string>("crop");
+  const [blurFgPct, setBlurFgPct] = useState<number>(45);
   const [gameSplitLayout, setGameSplitLayout] = useState<string>("gamer");
   const [podSplitLayout, setPodSplitLayout] = useState<string>("pod_auto");
   const [highlightColor, setHighlightColor] = useState<string>("yellow");
@@ -643,7 +644,7 @@ export default function StudioPage() {
           clip_index: idx + 1,
           clip_title: clip.title,
           aspect_ratio: ratio,
-          framing_mode: framingMode,
+          framing_mode: framingMode, blur_fg_pct: blurFgPct,
           split_layout: activeSplitLayout,
           use_logo: useLogo && hasLogo,
           use_outro: useOutro && hasOutro,
@@ -724,7 +725,7 @@ export default function StudioPage() {
           clips: targetList,
           export_type: exportType,
           aspect_ratio: "9:16",
-          framing_mode: framingMode,
+          framing_mode: framingMode, blur_fg_pct: blurFgPct,
           split_layout: activeSplitLayout,
           use_logo: useLogo && hasLogo,
           use_outro: useOutro && hasOutro,
@@ -975,6 +976,7 @@ export default function StudioPage() {
                   }}
                   onError={() => repairPreviewVideo()}
                   className="w-full rounded-xl bg-black border border-zinc-800 aspect-video"
+                  style={framingMode === "fit" ? { height: `%` } : undefined}
                 />
                 <div className="flex items-center justify-between text-[11px] text-zinc-500 px-1">
                   <span>
@@ -1034,6 +1036,19 @@ export default function StudioPage() {
                   >
                     Fit Full (Blur BG)
                   </button>
+                  {framingMode === "blur_bg" && (
+                    <select
+                      value={blurFgPct}
+                      onChange={(e) => setBlurFgPct(Number(e.target.value))}
+                      title="Sharp Foreground Screen Share"
+                      className="px-2 py-1 rounded bg-zinc-900 border border-indigo-500/60 text-zinc-100 text-xs focus:outline-none focus:border-indigo-400"
+                    >
+                      <option value={45}>45% Balanced (1080?864)</option>
+                      <option value={42}>42% Subtle Zoom (1080?806)</option>
+                      <option value={52}>52% Large Cinema (1080?998)</option>
+                      <option value={32}>32% Full Width (No Crop)</option>
+                    </select>
+                  )}
                   <button
                     type="button"
                     onClick={() => setFramingMode("game_split")}
