@@ -1173,6 +1173,7 @@ def render_tracked_vertical_clip(
     pct_end: float = 88.0,
     cancel_check=None,
     proc_register=None,
+    blur_fg_pct: int = 45,
 ):
     if cancel_check is not None and cancel_check():
         raise RenderCancelledError("Render stopped by user.")
@@ -1202,11 +1203,17 @@ def render_tracked_vertical_clip(
     elif effective_mode == "pod_split" and aspect_ratio != "16:9":
         filter_chains.append(build_pod_split_filter(video_path, start, end, out_w, out_h, pod_layout=split_layout))
     elif effective_mode == "blur_bg" and aspect_ratio != "16:9":
+        pct = max(30, min(65, int(blur_fg_pct or 45)))
+        fg_h = int(round(out_h * (pct / 100.0)))
+        fg_h -= (fg_h % 2)
+        fg_w_scaled = max(out_w, int(round(fg_h * (16.0 / 9.0))))
+        fg_w_scaled -= (fg_w_scaled % 2)
+        print(f"[face_cropper] blur_bg pct={pct}% -> fg={out_w}x{fg_h} (scaled {fg_w_scaled}x{fg_h})", flush=True)
         filter_chains.append(
             f"[0:v]split=2[bg][fg];"
             f"[bg]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,"
-            f"crop={out_w}:{out_h},boxblur=25:4,eq=brightness=-0.12[b];"
-            f"[fg]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[f];"
+            f"crop={out_w}:{out_h},boxblur=35:5,eq=brightness=-0.24:saturation=0.85[b];"
+            f"[fg]scale={fg_w_scaled}:{fg_h}:flags=lanczos,crop={out_w}:{fg_h}[f];"
             f"[b][f]overlay=(W-w)/2:(H-h)/2,setsar=1[base]"
         )
     else:

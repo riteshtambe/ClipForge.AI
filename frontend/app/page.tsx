@@ -1043,9 +1043,11 @@ export default function StudioPage() {
                       title="Sharp Foreground Screen Share"
                       className="px-2 py-1 rounded bg-zinc-900 border border-indigo-500/60 text-zinc-100 text-xs focus:outline-none focus:border-indigo-400"
                     >
+                      <option value={65}>65% Tall Portrait (1080?1248)</option>
+                      <option value={60}>60% Close-Up (1080?1152)</option>
+                      <option value={56}>56% Square Viral (1080?1080)</option>
                       <option value={45}>45% Balanced (1080?864)</option>
                       <option value={42}>42% Subtle Zoom (1080?806)</option>
-                      <option value={52}>52% Large Cinema (1080?998)</option>
                       <option value={32}>32% Full Width (No Crop)</option>
                     </select>
                   )}

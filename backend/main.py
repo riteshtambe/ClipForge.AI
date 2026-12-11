@@ -1847,6 +1847,7 @@ async def render_clip(project_id: str, req: RenderClipRequest):
             88.0,
             lambda: is_render_cancelled(project_id),
             lambda p: register_render_proc(project_id, p),
+            blur_fg_pct=getattr(req, "blur_fg_pct", 45),
         )
         if is_render_cancelled(project_id):
             raise RenderCancelledError("Clip export stopped before finalize.")
